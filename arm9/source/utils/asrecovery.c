@@ -1,0 +1,380 @@
+// Advanced Save Recovery (ASR) - GodMode9 integration
+// Reads the inserted Pokemon X/Y/OR/AS cartridge save (read-only), lets GodMode9's own
+// on-console cart save crypto (gamecart/save_ctr.c, exposed as C:/<name>.dec.sav) decrypt it,
+// extracts "main" with asrcore.c (normal mode, automatic salvage mode on failure) and writes it
+// as a Checkpoint backup: 0:/3ds/Checkpoint/saves/<0xUNIQUE title>/advanced save recovery/main
+// License: GPLv2 (same as GodMode9).
+#include "asrecovery.h"
+#include "asrcore.h"
+#include "fs.h"
+#include "ui.h"
+#include "sha.h"
+#include "rtc.h"
+#include "smdh.h"
+#include "gameutil.h"
+#include "fsdrive.h"
+#include "fsutil.h"
+
+#define ASR_BUILD_TAG "GodMode9 RefFix " VERSION " + Advanced save recovery asr2 (X/Y/OR/AS + Sun/Moon/US/UM)"
+
+// Write the text report to 0:/gm9/out (also when recovery failed, for debugging).
+// extra: cartridge-level lines collected before asr_run (sizes, cart type). No key material.
+static void WriteReport(const char* rpath, const char* game, const char* tidstr, const char* extra,
+                        const AsrResult* res, const char* folder, int prev_state, const char* diag_note) {
+    char* rep = (char*) malloc(sizeof(res->log) + 2048);
+    if (!rep) return;
+    u8 h[32];
+    char hs[65] = "-";
+    if (res->main) {
+        sha_quick(h, res->main, res->main_size, SHA256_MODE);
+        for (u32 i = 0; i < 32; i++) snprintf(hs + 2*i, 3, "%02x", h[i]);
+    }
+    int l = snprintf(rep, 2048,
+        "GodMode9 Advanced save recovery report\r\n"
+        "build: %s\r\n"
+        "game: %s (%s)\r\nmode: %s\r\nresult: %s\r\nreason: %s\r\nerror: %s\r\nnormal mode note: %s\r\n"
+        "candidate: %s\r\nprevious save state used: %s\r\n"
+        "game blocks: %lu, bad CRC16: %lu, fixed by swapping copies: %lu, IVFC-unverified DPFS blocks: %lu\r\n"
+        "main: %s (0x%lX bytes) sha256 %s\r\nprev state: %s\r\n"
+        "diagnostic image: %s\r\n"
+        "%s\r\n",
+        ASR_BUILD_TAG,
+        game, tidstr, (res->mode == ASR_MODE_NORMAL) ? "NORMAL" : "SALVAGE (automatic)",
+        asr_verdict_str(res->verdict), res->reason, res->error[0] ? res->error : "-", res->normal_fail[0] ? res->normal_fail : "-",
+        res->best_tag, res->used_previous_state ? "YES" : "no",
+        res->crc_blocks, res->crc_bad, res->crc_fixed, res->unverified_blocks,
+        res->main ? folder : "(not written)", res->main_size, hs,
+        prev_state == 1 ? "written" : (prev_state == 0 ? "-" : "write failed"),
+        diag_note ? diag_note : "not saved",
+        extra ? extra : "");
+    if (l > 0 && l < 2048) {
+        size_t ll = strlen(res->log);
+        memcpy(rep + l, res->log, ll + 1);
+        char* out = (char*) malloc((l + ll) * 2 + 4);
+        if (out) {
+            size_t o = 0;
+            for (size_t i = 0; rep[i]; i++) {
+                if (rep[i] == '\n' && (i == 0 || rep[i-1] != '\r')) out[o++] = '\r';
+                out[o++] = rep[i];
+            }
+            out[o] = 0;
+            fvx_rmkdir(OUTPUT_PATH);
+            FileSetData(rpath, out, o, 0, true);
+            free(out);
+        } else {
+            fvx_rmkdir(OUTPUT_PATH);
+            FileSetData(rpath, rep, strlen(rep), 0, true);
+        }
+    }
+    free(rep);
+}
+
+// defined (non-static) in gameutil.c, not exported in gameutil.h
+u32 LoadSmdhFromGameFile(const char* path, Smdh* smdh);
+
+#define ASR_CKPT_SAVES  "0:/3ds/Checkpoint/saves"
+#define ASR_BACKUP_NAME "advanced save recovery"
+#define ASR_PREV_NAME   "advanced save recovery (prev state)"
+
+void asr_sha256(uint8_t out[32], const void* data, uint32_t len) {
+    // the SHA engine FIFO needs 32-bit aligned input
+    if (!(((u32) data) & 3)) {
+        sha_quick(out, data, len, SHA256_MODE);
+        return;
+    }
+    static u8 tmp[0x1000] __attribute__((aligned(4)));
+    const u8* p = (const u8*) data;
+    sha_init(SHA256_MODE);
+    while (len) {
+        u32 n = (len > sizeof(tmp)) ? sizeof(tmp) : len;
+        memcpy(tmp, p, n);
+        sha_update(tmp, n);
+        p += n; len -= n;
+    }
+    sha_get(out);
+}
+
+static void AsrProgress(const char* msg) {
+    ShowString("Advanced save recovery\n \n%s", msg);
+}
+
+static const char* cart_suffixes[] = { ".dec.sav", "-priv.bin", ".trim.3ds", ".split.000", ".split.001", ".nds.enc", ".sav", ".3ds", ".txt", NULL };
+
+bool AsrIsCandidate(const char* path) {
+    if (!(DriveType(path) & DRV_CART)) return false;
+    const char* name = strrchr(path, '/');
+    name = name ? name + 1 : path;
+    size_t len = strlen(name);
+    if ((len > 4) && (strncasecmp(name + len - 4, ".sav", 4) == 0)) return true;
+    if ((len > 9) && (strncasecmp(name + len - 9, "-priv.bin", 9) == 0)) return true;
+    return false;
+}
+
+// "C:/NAME.sav" -> "NAME"
+static bool GetCartBaseName(char* base, size_t size, const char* path) {
+    const char* name = strrchr(path, '/');
+    name = name ? name + 1 : path;
+    size_t len = strlen(name);
+    for (const char** s = cart_suffixes; *s; s++) {
+        size_t sl = strlen(*s);
+        if ((len > sl) && (strncasecmp(name + len - sl, *s, sl) == 0)) {
+            if (len - sl + 1 > size) return false;
+            memcpy(base, name, len - sl);
+            base[len - sl] = '\0';
+            return true;
+        }
+    }
+    return false;
+}
+
+static void SanitizeCheckpointName(char* s) {
+    // Checkpoint StringUtils::removeForbiddenCharacters(): ".,!\/:?*"<>|" -> ' ', trim trailing spaces
+    static const char* illegal = ".,!\\/:?*\"<>|";
+    for (char* p = s; *p; p++) if (strchr(illegal, *p)) *p = ' ';
+    size_t l = strlen(s);
+    while (l && s[l-1] == ' ') s[--l] = '\0';
+}
+
+static const char* FallbackEnglishTitle(u64 tid) {
+    switch (tid) {
+        case ASR_TID_X:  return "Pok\xC3\xA9mon X";
+        case ASR_TID_Y:  return "Pok\xC3\xA9mon Y";
+        case ASR_TID_OR: return "Pok\xC3\xA9mon Omega Ruby";
+        case ASR_TID_AS: return "Pok\xC3\xA9mon Alpha Sapphire";
+        case ASR_TID_SUN:  return "Pok\xC3\xA9mon Sun";
+        case ASR_TID_MOON: return "Pok\xC3\xA9mon Moon";
+        case ASR_TID_US:   return "Pok\xC3\xA9mon Ultra Sun";
+        case ASR_TID_UM:   return "Pok\xC3\xA9mon Ultra Moon";
+        default: return "Unknown";
+    }
+}
+
+// find (or decide) the Checkpoint save folder for this title
+// Checkpoint (3ds/source/paths.cpp): "/3ds/Checkpoint/saves/" + "0x%05X " (unique id = (u32) tid >> 8) + English SMDH short title
+static bool FindCheckpointFolder(char* out, size_t size, u64 tid, const char* rom_path, bool* exists) {
+    char prefix[16];
+    char expected[160];
+    snprintf(prefix, sizeof(prefix), "0x%05lX", (u32) (((u32) tid) >> 8));
+
+    // expected name from the cartridge's SMDH (English title, like Checkpoint)
+    char desc[SMDH_SIZE_DESC_SHORT + 1] = { 0 };
+    Smdh* smdh = (Smdh*) malloc(sizeof(Smdh));
+    if (smdh && rom_path && (LoadSmdhFromGameFile(rom_path, smdh) == 0)) GetSmdhDescShort(desc, smdh);
+    free(smdh);
+    SanitizeCheckpointName(desc);
+    if (!*desc) {
+        strncpy(desc, FallbackEnglishTitle(tid), sizeof(desc) - 1);
+        SanitizeCheckpointName(desc);
+    }
+    snprintf(expected, sizeof(expected), "%s %s", prefix, desc);
+
+    // 1) exact Checkpoint folder name exists?
+    snprintf(out, size, "%s/%s", ASR_CKPT_SAVES, expected);
+    if (PathExist(out)) { *exists = true; return true; }
+
+    // 2) any folder starting with "0xUNIQUE" (e.g. created with another title string)
+    DIR dir;
+    FILINFO fno;
+    bool found = false;
+    if (fvx_opendir(&dir, ASR_CKPT_SAVES) == FR_OK) {
+        while ((fvx_readdir(&dir, &fno) == FR_OK) && *(fno.fname)) {
+            if (!(fno.fattrib & AM_DIR)) continue;
+            size_t pl = strlen(prefix);
+            if ((strncasecmp(fno.fname, prefix, pl) == 0) && ((fno.fname[pl] == ' ') || (fno.fname[pl] == '\0'))) {
+                snprintf(out, size, "%s/%s", ASR_CKPT_SAVES, fno.fname);
+                found = true;
+                break;
+            }
+        }
+        fvx_closedir(&dir);
+    }
+    if (found) { *exists = true; return true; }
+
+    // 3) create it with Checkpoint's naming convention
+    snprintf(out, size, "%s/%s", ASR_CKPT_SAVES, expected);
+    *exists = false;
+    return true;
+}
+
+static void TimeStamp(char* ts, size_t size) {
+    DsTime t;
+    get_dstime(&t);
+    snprintf(ts, size, "20%02X%02X%02X_%02X%02X%02X", (unsigned) t.bcd_Y, (unsigned) t.bcd_M, (unsigned) t.bcd_D,
+        (unsigned) t.bcd_h, (unsigned) t.bcd_m, (unsigned) t.bcd_s);
+}
+
+static bool WriteBackup(const char* folder, const u8* data, u32 size) {
+    char path[320];
+    if (fvx_rmkdir(folder) != FR_OK && !PathExist(folder)) return false;
+    snprintf(path, sizeof(path), "%s/main", folder);
+    return FileSetData(path, data, size, 0, true);
+}
+
+u32 AdvancedSaveRecovery(const char* path) {
+    char base[64];
+    char dec_path[128], priv_path[128], rom_path[128], sav_path[128];
+    char tidstr[20];
+    u64 tid = 0;
+    u8* img = NULL;
+    AsrResult* res = NULL;
+    u32 ret = 1;
+    char extra[512] = "";
+
+    if (!(DriveType(path) & DRV_CART) || !GetCartBaseName(base, sizeof(base), path)) {
+        ShowPrompt(false, "Advanced save recovery\n \nPlease select the .sav (or -priv.bin)\nof a 3DS game cart in the GAMECART drive.");
+        return 1;
+    }
+    snprintf(dec_path, sizeof(dec_path), "C:/%s.dec.sav", base);
+    snprintf(priv_path, sizeof(priv_path), "C:/%s-priv.bin", base);
+    snprintf(sav_path, sizeof(sav_path), "C:/%s.sav", base);
+    snprintf(rom_path, sizeof(rom_path), "C:/%s.3ds", base);
+    if (!PathExist(rom_path)) snprintf(rom_path, sizeof(rom_path), "C:/%s.trim.3ds", base);
+
+    // title ID from the cartridge NCSD header (media ID @ 0x108)
+    u8 ncsd[0x200];
+    if (PathExist(rom_path) && (fvx_qread(rom_path, ncsd, 0, sizeof(ncsd), NULL) == FR_OK) &&
+        (memcmp(ncsd + 0x100, "NCSD", 4) == 0)) tid = getle64(ncsd + 0x108);
+    snprintf(tidstr, sizeof(tidstr), "%016llX", tid);
+
+    const char* game = asr_game_name(tid);
+    if (!game) {
+        ShowPrompt(false, "Advanced save recovery\n \nUnsupported title: %s\n \nSupported: Pokemon X, Y, Omega Ruby,\nAlpha Sapphire, Sun, Moon,\nUltra Sun, Ultra Moon.\nNothing was written.", tidstr);
+        return 1;
+    }
+    if (!PathExist(sav_path) || !PathExist(priv_path)) {
+        ShowPrompt(false, "Advanced save recovery\n \nCart save (.sav) or private header\n(-priv.bin) not found.\nNothing was written.");
+        return 1;
+    }
+    if (!PathExist(dec_path)) {
+        ShowPrompt(false, "Advanced save recovery\n \nGodMode9 could not set up the cart\nsave crypto (no %s.dec.sav).\nNothing was written.", base);
+        return 1;
+    }
+
+    if (!ShowPrompt(true, "Advanced save recovery\n \nGame: %s\nTitle ID: %s\n \nRead the cartridge save (read-only),\nextract 'main' and save it to the\nCheckpoint folder?", game, tidstr))
+        return 1;
+
+    // read the decrypted save image from the cartridge (GM9 decrypts on-console)
+    u32 size = FileGetSize(dec_path);
+    if (!size || (size > 0x800000)) {
+        ShowPrompt(false, "Advanced save recovery\n \nUnexpected save size: 0x%lX", size);
+        return 1;
+    }
+    img = (u8*) malloc(size);
+    res = (AsrResult*) malloc(sizeof(AsrResult));
+    if (!img || !res) {
+        ShowPrompt(false, "Advanced save recovery\n \nOut of memory.");
+        goto done;
+    }
+    for (u32 pos = 0; pos < size; pos += 0x10000) {
+        u32 n = (size - pos > 0x10000) ? 0x10000 : size - pos;
+        UINT br = 0;
+        if (!ShowProgress(pos, size, "Reading cart save (read-only)")) goto done;
+        if ((fvx_qread(dec_path, img + pos, pos, n, &br) != FR_OK) || (br != n)) {
+            ShowPrompt(false, "Advanced save recovery\n \nError reading the cart save at 0x%lX.\nNothing was written.", pos);
+            goto done;
+        }
+    }
+    ShowProgress(1, 1, "Reading cart save (read-only)");
+
+    // cartridge-level diagnostics (sizes only, no key material)
+    u32 raw_size = FileGetSize(sav_path);
+    u32 priv_size = FileGetSize(priv_path);
+    const char* ctype;
+    if (raw_size && size == raw_size) ctype = "CARD2 (no wear leveling; .dec.sav size == .sav size)";
+    else if (raw_size && size + 0x2000 == raw_size) ctype = "SPI flash (wear leveling resolved by GM9; .dec.sav size == .sav size - 0x2000)";
+    else ctype = "unknown (.dec.sav / .sav size relationship unexpected)";
+    snprintf(extra, sizeof(extra),
+        "cartridge: %s\r\n"
+        "C:/%s.sav size: 0x%lX\r\n"
+        "C:/%s.dec.sav size: 0x%lX (image read: 0x%lX)\r\n"
+        "C:/%s-priv.bin size: 0x%lX, present: %s\r\n"
+        "save chip type: %s\r\n",
+        base, base, raw_size, base, size, size, base, priv_size, PathExist(priv_path) ? "yes" : "no", ctype);
+    asr_run(img, size, tid, 0, res, AsrProgress);
+    free(img); img = NULL;
+
+    int failed = (!res->main || res->verdict == ASR_V_FAILED);
+    if (failed) {
+        char ts0[20], rp0[128];
+        TimeStamp(ts0, sizeof(ts0));
+        snprintf(rp0, sizeof(rp0), "%s/ASR_%s_%s.txt", OUTPUT_PATH, tidstr, ts0);
+        WriteReport(rp0, game, tidstr, extra, res, "", 0, "not saved");
+        int save_diag = ShowPrompt(true, "Advanced save recovery\n \nMode: %s\nResult: FAILED\n%s\n \nNothing was written to Checkpoint.\nReport: %s\n \nAlso save decrypted image for diagnostics?\n(default: No = press B)",
+            (res->mode == ASR_MODE_NORMAL) ? "NORMAL" : "SALVAGE (automatic)", res->error, rp0);
+        if (save_diag) {
+            char dp[160];
+            snprintf(dp, sizeof(dp), "%s/ASR_%s_%s.dec.sav", OUTPUT_PATH, tidstr, ts0);
+            u32 fl = 0;
+            bool ok = PathCopy(dp, dec_path, &fl);
+            ShowPrompt(false, "Advanced save recovery\n \n%s\n%s", ok ? "Diagnostic image saved:" : "Could not save diagnostic image:", dp);
+        }
+        goto done;
+    }
+
+    // destination folder
+    char ckpt[200], folder[300], prev_folder[300], ts[20];
+    bool ckpt_exists = false;
+    TimeStamp(ts, sizeof(ts));
+    FindCheckpointFolder(ckpt, sizeof(ckpt), tid, rom_path, &ckpt_exists);
+    snprintf(folder, sizeof(folder), "%s/%s", ckpt, ASR_BACKUP_NAME);
+    snprintf(prev_folder, sizeof(prev_folder), "%s/%s", ckpt, ASR_PREV_NAME);
+
+    char main_path[320];
+    snprintf(main_path, sizeof(main_path), "%s/main", folder);
+    bool clash = PathExist(main_path);
+    if (res->prev) {
+        char p2[320];
+        snprintf(p2, sizeof(p2), "%s/main", prev_folder);
+        clash = clash || PathExist(p2);
+    }
+    if (clash) {
+        const char* opts[3] = { "Save as new folder (with date/time)", "Overwrite existing", "Cancel" };
+        u32 sel = ShowSelectPrompt(3, opts, "Advanced save recovery\n \nA previous result already exists in:\n%s", ASR_BACKUP_NAME);
+        if (sel == 1) {
+            snprintf(folder, sizeof(folder), "%s/%s %s", ckpt, ASR_BACKUP_NAME, ts);
+            snprintf(prev_folder, sizeof(prev_folder), "%s/%s %s", ckpt, ASR_PREV_NAME, ts);
+        } else if (sel != 2) {
+            ShowPrompt(false, "Advanced save recovery\n \nCancelled. Nothing was written.");
+            goto done;
+        }
+    }
+
+    if (!CheckWritePermissions(ckpt)) goto done;
+    if (!WriteBackup(folder, res->main, res->main_size)) {
+        ShowPrompt(false, "Advanced save recovery\n \nFailed writing to\n%s", folder);
+        goto done;
+    }
+    bool prev_ok = false;
+    if (res->prev) prev_ok = WriteBackup(prev_folder, res->prev, res->prev_size);
+
+    // text report (outside the Checkpoint folder: Checkpoint would restore every file in a backup folder)
+    char rpath[128];
+    snprintf(rpath, sizeof(rpath), "%s/ASR_%s_%s.txt", OUTPUT_PATH, tidstr, ts);
+    char diag_note[200] = "not saved";
+
+    ShowPrompt(false, "Advanced save recovery\n \nGame: %s\nMode: %s\nResult: %s\n%s\n%s%s \nSaved: %s/main%s%s\nReport: %s",
+        game,
+        (res->mode == ASR_MODE_NORMAL) ? "NORMAL" : "SALVAGE (entered automatically)",
+        asr_verdict_str(res->verdict), res->reason,
+        res->used_previous_state ? "NOTE: the latest save state was broken,\nthe PREVIOUS save state was restored.\n" : "",
+        (res->verdict != ASR_V_FULL) ? "Check the main with PKHeX before use!\n" : "",
+        folder,
+        res->prev ? "\nOther save state: " : "", res->prev ? ASR_PREV_NAME : "",
+        rpath);
+    if (ShowPrompt(true, "Advanced save recovery\n \nAlso save decrypted image for diagnostics?\n \nIt would be written to\n0:/gm9/out (decrypted save data).\n \nA = Yes    B = No (default)")) {
+        char dp[160];
+        snprintf(dp, sizeof(dp), "%s/ASR_%s_%s.dec.sav", OUTPUT_PATH, tidstr, ts);
+        u32 fl = 0;
+        bool ok = PathCopy(dp, dec_path, &fl);
+        snprintf(diag_note, sizeof(diag_note), "%s %s", ok ? "saved:" : "WRITE FAILED:", dp);
+        ShowPrompt(false, "Advanced save recovery\n \n%s\n%s", ok ? "Diagnostic image saved:" : "Could not save diagnostic image:", dp);
+    }
+    WriteReport(rpath, game, tidstr, extra, res, folder, res->prev ? (prev_ok ? 1 : -1) : 0, diag_note);
+
+    ret = 0;
+
+done:
+    free(img);
+    if (res) { asr_result_free(res); free(res); }
+    return ret;
+}

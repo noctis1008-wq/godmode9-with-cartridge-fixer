@@ -29,6 +29,7 @@
 #include "pxi.h"
 #include "language.h"
 #include "gm9lua.h"
+#include "asrecovery.h"
 
 #ifndef N_PANES
 #define N_PANES 3
@@ -1308,10 +1309,11 @@ u32 FileHandlerMenu(char* current_path, u32* cursor, u32* scroll, PaneData** pan
         (strncmp(clipboard->entry[0].path, file_path, 256) != 0)) ?
         (int) ++n_opt : -1;
     int searchdrv = (DriveType(current_path) & DRV_SEARCH) ? ++n_opt : -1;
+    int asrecover = (AsrIsCandidate(file_path) && (n_marked <= 1)) ? ++n_opt : -1; // Advanced save recovery (GAMECART)
     int titleman = -1;
     if (DriveType(current_path) & DRV_TITLEMAN) {
         // special case: title manager (disable almost everything)
-        hexviewer = textviewer = calcsha256 = calcsha1 = calccmac = fileinfo = copystd = inject = searchdrv = -1;
+        hexviewer = textviewer = calcsha256 = calcsha1 = calccmac = fileinfo = copystd = inject = searchdrv = asrecover = -1;
         special = 1;
         titleman = 2;
         n_opt = 2;
@@ -1378,6 +1380,7 @@ u32 FileHandlerMenu(char* current_path, u32* cursor, u32* scroll, PaneData** pan
     if (inject > 0) optionstr[inject-1] = STR_INJECT_DATA_AT_OFFSET;
     if (searchdrv > 0) optionstr[searchdrv-1] = STR_OPEN_CONTAINING_FOLDER;
     if (titleman > 0) optionstr[titleman-1] = STR_OPEN_TITLE_FOLDER;
+    if (asrecover > 0) optionstr[asrecover-1] = "Advanced save recovery";
 
     int user_select = (int) ((n_marked > 1) ?
         ShowSelectPrompt(n_opt, optionstr, STR_PATH_N_FILES_SELECTED, pathstr, n_marked) :
@@ -1507,6 +1510,11 @@ u32 FileHandlerMenu(char* current_path, u32* cursor, u32* scroll, PaneData** pan
             if (*cursor >= current_dir->n_entries)
                 *cursor = 1;
         }
+        return 0;
+    }
+    else if (user_select == asrecover) { // -> Advanced save recovery (Pokemon X/Y/OR/AS/SM/USUM cart save -> Checkpoint main)
+        AdvancedSaveRecovery(file_path);
+        GetDirContents(current_dir, current_path);
         return 0;
     }
     else if (user_select != special) {
