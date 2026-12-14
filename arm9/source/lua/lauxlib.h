@@ -267,8 +267,10 @@ typedef struct luaL_Stream {
 
 /* print an error message */
 #if !defined(lua_writestringerror)
-#define lua_writestringerror(s,p) \
-        (fprintf(stderr, (s), (p)), fflush(stderr))
+/* GM9 fork: stderr is the libsysbase null device on the 3DS, so this output
+** was always discarded. Not calling fprintf() keeps newlib's second, float
+** capable printf engine (~14 KiB) out of the ARM9 code region. */
+#define lua_writestringerror(s,p) ((void)(s), (void)(p))
 #endif
 
 /* }================================================================== */
