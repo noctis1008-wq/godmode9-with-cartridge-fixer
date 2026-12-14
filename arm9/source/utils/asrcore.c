@@ -535,6 +535,7 @@ static int parse_disa_header(Sl img, DisaH* H) {
     return 1;
 }
 
+#define DEFAULT_LAYOUT_SIZE 0x100000U
 static void default_disa(DisaH* H) {
     memset(H, 0, sizeof(DisaH));
     H->sec_off = 0x200; H->pri_off = 0x330; H->tsz = 0x12C;
@@ -1033,9 +1034,15 @@ static int make_anchors(Sl img, AsrResult* r, const char* pfx, DisaH* Hp, Anchor
     int na = 0;
     int latest = 0, prev = 1;
     if (!parse_disa_header(img, &H)) {
+        // the default layout is the one of the 1 MiB ORAS/XY saves (CARD2 carts): never guess it for other sizes
+        if (img.n != DEFAULT_LAYOUT_SIZE) {
+            snprintf(r->error, sizeof(r->error), "DISA header unreadable and the save size 0x%lX is not the 0x100000 of the default layout", (unsigned long) img.n);
+            lg(r, "[%s] DISA header unreadable, no default layout for this save size\n", pfx);
+            return -1;
+        }
         default_disa(&H);
         r->disa_header_broken = 1;
-        lg(r, "[%s] DISA header unreadable -> default ORAS/XY CARD2 layout\n", pfx);
+        lg(r, "[%s] DISA header unreadable -> default 1 MiB layout (as in ORAS/XY CARD2 saves)\n", pfx);
     }
     struct { U64 off; int sha_ok; int geo_ok; Geo geo; } tb[2];
   retry_layout:
@@ -1071,10 +1078,10 @@ static int make_anchors(Sl img, AsrResult* r, const char* pfx, DisaH* Hp, Anchor
     }
     if (tb[prev].geo_ok)
         an[na++] = (Anchor) { "previous", tb[prev].geo, 1, tb[prev].geo.master, 1, tb[prev].geo.l1sel, 0, tb[prev].off, 0 };
-    if (!na && !r->disa_header_broken) {
+    if (!na && !r->disa_header_broken && img.n == DEFAULT_LAYOUT_SIZE) {
         // C-port extension (python stops here): the DISA header parsed but points to garbage
-        // -> retry with the known ORAS/XY CARD2 layout
-        lg(r, "  no readable partition table via DISA header -> retrying with default ORAS/XY CARD2 layout\n");
+        // -> retry with the known 1 MiB ORAS/XY layout (only for 0x100000-byte saves)
+        lg(r, "  no readable partition table via DISA header -> retrying with the default 1 MiB layout (as in ORAS/XY CARD2 saves)\n");
         default_disa(&H);
         r->disa_header_broken = 1;
         r->layout_fallback = 1;
@@ -1386,7 +1393,7 @@ void asr_diagnose(const uint8_t* img_p, uint32_t img_size, uint64_t tid, AsrResu
     lg(r, "---- structural diagnostics ----\n");
     lg(r, "[diag] decrypted image size 0x%lX -> %s\n", (unsigned long) img_size,
        (img_size == 0xFE000) ? "0xFE000: SPI flash cart, wear leveling already resolved by GM9" :
-       (img_size == 0x100000) ? "0x100000: CARD2 cart (no wear leveling), or full-size image" : "unexpected size");
+       (img_size == 0x100000) ? "0x100000: CARD2 cart (no wear leveling), or full-size image" : "other size (e.g. SD title save of a digital game, or a small save chip)");
     {
         // quick signature of the header area: an all-0xFF / undecrypted image is easy to spot
         U32 ff = 0, zz = 0;

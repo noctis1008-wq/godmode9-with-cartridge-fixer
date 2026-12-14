@@ -164,5 +164,110 @@ base = glob.glob(f"{sd}/{CK}/0x0FFE0 *")[0]
 check("identical states: only one folder", os.listdir(base) == ["advanced save recovery"] and tree_files(base + "/advanced save recovery") == flat(T), str(os.listdir(base)))
 shutil.rmtree(t)
 
+
+# 8. CARD2 cart: .sav and .dec.sav have the same size, GM9 .txt says CARD2 -> wording says CARD2 (no "chip")
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
+cart(c, img); open(c + "/TESTCART.txt", "w").write("Title ID     : %s\nSave Type    : CARD2\n" % TID)
+o = run(c, sd)
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_{TID}_*.txt")[0], "rb").read().decode()
+check("CARD2: prompt names CARD2, no chip", "Save type: CARD2 (no flash chip)" in o and "Save chip:" not in o and "Wear leveling: no" in o, o[:400])
+check("CARD2: report", "save chip type (GM9): CARD2 (CARD2:" in rep and "same size: no wear leveling" in rep and "wear leveling: not detected" in rep, rep[:700])
+check("CARD2: result as usual", "Result: FULLY VERIFIED" in o and len(tree_files(glob.glob(f"{sd}/{CK}/0x0FFE0 *")[0] + "/advanced save recovery")) == len(want))
+shutil.rmtree(t)
+
+# 9. digital (eShop) title saves on the SD card: A:/B:/title/00040000/<8 hex>/data/00000001.sav (GM9 decrypts on A:/B:; plain DISA)
+def run_sd(sd, path, a=None, b=None, sel=0, diag=0):
+    env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0")
+    if a: env["ASR_A"] = a
+    if b: env["ASR_B"] = b
+    out = subprocess.run([HOST, "/nonexistent-cart", sd, path, str(sel), str(diag)], capture_output=True, text=True, timeout=120, env=env)
+    if out.returncode != 0: print(out.stdout, out.stderr[-800:])
+    check("glue_host exit (sd)", out.returncode == 0, out.stderr[-300:])
+    return out.stdout
+def cand(path):
+    out = subprocess.run([HOST, "--cand", path], capture_output=True, text=True, timeout=30)
+    return out.stdout.strip() == "1"
+def mkdrive(root, lo, image, tmd=True, upper=False, name="00000001.sav"):
+    h = "%08X" % lo if upper else "%08x" % lo
+    d = f"{root}/title/00040000/{h}"
+    os.makedirs(d + "/data", exist_ok=True); open(f"{d}/data/{name}", "wb").write(image)
+    if tmd:
+        os.makedirs(d + "/content", exist_ok=True); open(f"{d}/content/00000000.tmd", "wb").write(b"\0" * 0x100); open(f"{d}/content/00000001.tmd", "wb").write(b"\0" * 0x100)
+    return f"{d}/data/{name}"
+def snap(root): return {k: v for k, v in tree_files(root).items()}
+LO = 0x00ABCD00
+cmac = rnd(0x10, 404)                       # digital saves start with a 0x10 CMAC; the DISA magic is at +0x100
+dimg = bytearray(img); dimg[0:0x10] = cmac; dimg = bytes(dimg)
+t = tempfile.mkdtemp(); A = t + "/A"; Bd = t + "/B"; sd = t + "/sd"; os.makedirs(sd); os.makedirs(Bd)
+p = mkdrive(A, LO, dimg); before = snap(A)
+o = run_sd(sd, "A:/title/00040000/00abcd00/data/00000001.sav", a=A, b=Bd, diag=1)
+dirs = glob.glob(f"{sd}/{CK}/0x0ABCD *")
+check("sd generic: Checkpoint folder named from the TMD's SMDH", len(dirs) == 1 and dirs[0].endswith("0x0ABCD Host Test Game"), str(dirs))
+got = tree_files(dirs[0] + "/advanced save recovery") if dirs else {}
+check("sd generic: all files written (CMAC prefix ignored)", got == want, "%d vs %d" % (len(got), len(want)))
+reps = glob.glob(f"{sd}/gm9/out/ASR_00040000%08X_*.txt" % LO)
+rep = open(reps[0], "rb").read().decode() if reps else ""
+check("sd generic: prompt says SD title save, drive, no wear leveling", "SD title save (digital), drive A:" in o and "No wear leveling" in o and "Read the SD title save" in o and "Title ID: 00040000%08X" % LO in o, o[:500])
+check("sd generic: no cart wording", "Save chip" not in o and "cart save" not in o and "CARD2" not in o)
+check("sd generic: report", len(reps) == 1 and "SD title save of a digital title" in rep and "drive: A: (SysNAND SD)" in rep and "no wear leveling" in rep and "GENERIC mode" in rep, rep[:600])
+check("sd generic: diagnostic copy is the decrypted image", len(glob.glob(f"{sd}/gm9/out/ASR_00040000%08X_*.dec.sav" % LO)) == 1 and open(glob.glob(f"{sd}/gm9/out/ASR_00040000%08X_*.dec.sav" % LO)[0], "rb").read() == dimg)
+check("sd generic: SD drive untouched (read-only)", snap(A) == before and "WRITE-VIOLATION" not in o)
+shutil.rmtree(t)
+
+# EmuNAND (B:) + uppercase hex path + title folder with differently-cased components
+t = tempfile.mkdtemp(); Bd = t + "/B"; sd = t + "/sd"; os.makedirs(sd)
+mkdrive(Bd, LO, dimg, upper=True); before = snap(Bd)
+o = run_sd(sd, "B:/title/00040000/00ABCD00/data/00000001.sav", b=Bd)
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_00040000%08X_*.txt" % LO)[0], "rb").read().decode()
+check("sd B: drive B reported", "drive B:" in o and "drive: B: (EmuNAND SD)" in rep, o[:300])
+check("sd B: files written", tree_files(glob.glob(f"{sd}/{CK}/0x0ABCD *")[0] + "/advanced save recovery") == want)
+check("sd B: read-only", snap(Bd) == before and "WRITE-VIOLATION" not in o)
+shutil.rmtree(t)
+
+# no TMD at all -> fallback name "Unknown"; second run hits the conflict prompt like a cart
+t = tempfile.mkdtemp(); A = t + "/A"; sd = t + "/sd"; os.makedirs(sd)
+mkdrive(A, LO, dimg, tmd=False)
+o = run_sd(sd, "A:/title/00040000/00abcd00/data/00000001.sav", a=A)
+check("sd no TMD: fallback title name", os.path.isdir(f"{sd}/{CK}/0x0ABCD Unknown/advanced save recovery"), str(glob.glob(f"{sd}/{CK}/*")))
+o = run_sd(sd, "A:/title/00040000/00abcd00/data/00000001.sav", a=A, sel=1)
+check("sd: conflict prompt + new folder", "already exists" in o and len(os.listdir(f"{sd}/{CK}/0x0ABCD Unknown")) == 2)
+shutil.rmtree(t)
+
+# missing file behind a valid path shape: clean message, nothing written
+t = tempfile.mkdtemp(); A = t + "/A"; sd = t + "/sd"; os.makedirs(sd); os.makedirs(A)
+o = run_sd(sd, "A:/title/00040000/00abcd00/data/00000001.sav", a=A)
+check("sd missing save: message", "SD title save not found" in o and not os.path.exists(f"{sd}/{CK}"))
+# not a save (random bytes, wrong size): FAILED without the cart default layout
+mkdrive(A, LO, rnd(0x23000, 7)); o = run_sd(sd, "A:/title/00040000/00abcd00/data/00000001.sav", a=A)
+check("sd garbage: failed, nothing in Checkpoint", "Result: FAILED" in o and not os.path.exists(f"{sd}/{CK}"), o[-400:])
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_00040000%08X_*.txt" % LO)[0], "rb").read().decode()
+check("sd garbage: no default CARD2 layout guess for a non-1 MiB save", "default 1 MiB layout" not in rep and "default ORAS" not in rep, rep[:300])
+shutil.rmtree(t)
+
+# digital Pokemon title (Omega Ruby 0011C400): routed to the Pokemon path, which accepts a digital image of any size
+# (a synthetic non-Pokemon image fails there; verifies routing + SD wording + no cart assumptions; real images: private local tests)
+t = tempfile.mkdtemp(); A = t + "/A"; sd = t + "/sd"; os.makedirs(sd)
+mkdrive(A, 0x0011C400, dimg); before = snap(A)
+o = run_sd(sd, "A:/title/00040000/0011C400/data/00000001.sav", a=A)
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_000400000011C400_*.txt")[0], "rb").read().decode()
+check("sd pokemon: routed to the Pokemon path", "Game: Pok" in o and "Read the SD title save (read-only)" in o and "generic mode" not in o, o[:400])
+check("sd pokemon: report mentions SD title save, not cart", "SD title save of a digital title" in rep and "cartridge:" not in rep and "-priv.bin" not in rep, rep[:500])
+check("sd pokemon: read-only, checkpoint output only, no crash on a non-Pokemon image", snap(A) == before and "WRITE-VIOLATION" not in o and "Report: " in o and "RESULT" in o)
+shutil.rmtree(t)
+
+# the menu entry: path shapes
+good = ["A:/title/00040000/00abcd00/data/00000001.sav", "B:/title/00040000/0011C400/data/00000001.sav",
+        "a:/TITLE/00040000/0011c400/DATA/00000001.SAV", "b:/Title/00040000/0011C400/data/00000001.sav",
+        "C:/TESTCART.sav", "C:/TESTCART-priv.bin", "C:/TESTCART.dec.sav"]
+bad = ["A:/title/00040000/00abcd00/data/00000002.sav", "A:/title/00040010/00abcd00/data/00000001.sav",
+       "A:/title/00040000/00abcd0/data/00000001.sav", "A:/title/00040000/00abcd000/data/00000001.sav",
+       "A:/title/00040000/00abcdzz/data/00000001.sav", "A:/title/00040000/00abcd00/content/00000001.sav",
+       "A:/title/00040000/00abcd00/data/00000001.sav.bak", "A:/title/00040000/00abcd00/data/00000001.sav/x",
+       "A:/title/00040000/00abcd00/data/", "A:/title/00040000/00abcd00/00000001.sav", "A:/x/title/00040000/00abcd00/data/00000001.sav",
+       "1:/title/00040000/00abcd00/data/00000001.sav", "0:/title/00040000/00abcd00/data/00000001.sav", "A:title/00040000/00abcd00/data/00000001.sav",
+       "A:/title/00040000/00abcd00/data/00000001.txt", "0:/TESTCART.sav", "A:/", "A:", ""]
+check("menu entry shown on valid shapes", all(cand(x) for x in good), str([x for x in good if not cand(x)]))
+check("menu entry hidden on other shapes", not any(cand(x) for x in bad), str([x for x in bad if cand(x)]))
+
 print("glue tests: %d checks passed, %d failed" % (NPASS, len(FAILS)))
 sys.exit(1 if FAILS else 0)

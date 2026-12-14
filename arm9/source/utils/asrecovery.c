@@ -1,5 +1,5 @@
 // Advanced Save Recovery (ASR) - GodMode9 integration
-// Reads the inserted Pokemon X/Y/OR/AS cartridge save (read-only), lets GodMode9's own
+// Reads the inserted 3DS cartridge save (or the SD save of a digital title, read-only), lets GodMode9's own
 // on-console cart save crypto (gamecart/save_ctr.c, exposed as C:/<name>.dec.sav) decrypt it,
 // extracts "main" with asrcore.c (normal mode, automatic salvage mode on failure) and writes it
 // as a Checkpoint backup: 0:/3ds/Checkpoint/saves/<0xUNIQUE title>/advanced save recovery/main
@@ -15,7 +15,7 @@
 #include "fsdrive.h"
 #include "fsutil.h"
 
-#define ASR_BUILD_TAG "GodMode9 RefFix " VERSION " + Advanced save recovery asr4 (generic mode for any 3DS cart incl. newest + previous state; Pokemon X/Y/OR/AS/Sun/Moon/US/UM keep their dedicated path)"
+#define ASR_BUILD_TAG "GodMode9 RefFix " VERSION " + Advanced save recovery asr5 (generic mode for any 3DS cart or digital SD title save incl. newest + previous state; Pokemon X/Y/OR/AS/Sun/Moon/US/UM keep their dedicated path)"
 
 static void WriteCrlf(const char* rpath, const char* rep);
 
@@ -58,6 +58,7 @@ static void WriteReport(const char* rpath, const char* game, const char* tidstr,
 
 // defined (non-static) in gameutil.c, not exported in gameutil.h
 u32 LoadSmdhFromGameFile(const char* path, Smdh* smdh);
+u32 GetTitleIdTmdPath(char* path_tmd, const u64 title_id, bool from_emunand);
 
 #define ASR_CKPT_SAVES  "0:/3ds/Checkpoint/saves"
 #define ASR_BACKUP_NAME "advanced save recovery"
@@ -87,7 +88,35 @@ static void AsrProgress(const char* msg) {
 
 static const char* cart_suffixes[] = { ".dec.sav", "-priv.bin", ".trim.3ds", ".split.000", ".split.001", ".nds.enc", ".sav", ".3ds", ".txt", NULL };
 
+// Digital (eShop) title save on the SD card: "A:/title/00040000/<8 hex>/data/00000001.sav" (A: = SysNAND SD, B: = EmuNAND SD).
+// GodMode9 decrypts it transparently on A:/B: (plaintext DISA, magic at +0x100, no wear leveling). Case-insensitive.
+// Returns the drive letter ('A'/'B') and the title ID (0x0004000000000000 | 8 hex digits), or 0 if the path has another shape.
+static char ParseSdTitleSave(const char* path, u64* tid) {
+    static const char mid[] = ":/title/00040000/";
+    static const char tail[] = "/data/00000001.sav";
+    if (!path || (strlen(path) != 1 + (sizeof(mid) - 1) + 8 + (sizeof(tail) - 1))) return 0;
+    char drv = path[0];
+    if (drv >= 'a' && drv <= 'z') drv -= 'a' - 'A';
+    if (drv != 'A' && drv != 'B') return 0;
+    if (strncasecmp(path + 1, mid, sizeof(mid) - 1) != 0) return 0;
+    u64 lo = 0;
+    const char* h = path + 1 + (sizeof(mid) - 1);
+    for (int i = 0; i < 8; i++) {
+        char c = h[i];
+        u32 v;
+        if (c >= '0' && c <= '9') v = c - '0';
+        else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+        else return 0;
+        lo = (lo << 4) | v;
+    }
+    if (strncasecmp(h + 8, tail, sizeof(tail) - 1) != 0) return 0;
+    if (tid) *tid = 0x0004000000000000ULL | lo;
+    return drv;
+}
+
 bool AsrIsCandidate(const char* path) {
+    if (ParseSdTitleSave(path, NULL)) return true;
     if (!(DriveType(path) & DRV_CART)) return false;
     const char* name = strrchr(path, '/');
     name = name ? name + 1 : path;
@@ -146,7 +175,7 @@ static bool FindCheckpointFolder(char* out, size_t size, u64 tid, const char* ro
     // expected name from the cartridge's SMDH (English title, like Checkpoint)
     char desc[SMDH_SIZE_DESC_SHORT + 1] = { 0 };
     Smdh* smdh = (Smdh*) malloc(sizeof(Smdh));
-    if (smdh && rom_path && (LoadSmdhFromGameFile(rom_path, smdh) == 0)) GetSmdhDescShort(desc, smdh);
+    if (smdh && rom_path && *rom_path && (LoadSmdhFromGameFile(rom_path, smdh) == 0)) GetSmdhDescShort(desc, smdh);
     free(smdh);
     SanitizeCheckpointName(desc);
     if (!*desc) {
@@ -216,14 +245,14 @@ static u8* ReadCartImage(const char* dec_path, u32* psize) {
     for (u32 pos = 0; pos < size; pos += 0x10000) {
         u32 n = (size - pos > 0x10000) ? 0x10000 : size - pos;
         UINT br = 0;
-        if (!ShowProgress(pos, size, "Reading cart save (read-only)")) { free(img); return NULL; }
+        if (!ShowProgress(pos, size, "Reading save (read-only)")) { free(img); return NULL; }
         if ((fvx_qread(dec_path, img + pos, pos, n, &br) != FR_OK) || (br != n)) {
-            ShowPrompt(false, "Advanced save recovery\n \nError reading the cart save at 0x%lX.\nNothing was written.", pos);
+            ShowPrompt(false, "Advanced save recovery\n \nError reading the save at 0x%lX.\nNothing was written.", pos);
             free(img);
             return NULL;
         }
     }
-    ShowProgress(1, 1, "Reading cart save (read-only)");
+    ShowProgress(1, 1, "Reading save (read-only)");
     *psize = size;
     return img;
 }
@@ -265,18 +294,34 @@ static int FlashInfo(char* out, size_t osz, char* brief, size_t bsz, const char*
     }
     free(raw);
     *raw_blank = blank;
-    snprintf(brief, bsz, "Save chip: %s, ID %s, 0x%lX bytes\nWear leveling: %s%s", st, id, size, wl ? "yes" : "no", blank ? "\nSAVE CHIP IS BLANK (all 0xFF/0x00)" : "");
+    bool card2 = (strncasecmp(st, "CARD2", 5) == 0);
+    if (card2)
+        snprintf(brief, bsz, "Save type: CARD2 (no flash chip), 0x%lX bytes\nWear leveling: no%s", size, blank ? "\nSAVE IS BLANK (all 0xFF/0x00)" : "");
+    else
+        snprintf(brief, bsz, "Save chip: %s, ID %s, 0x%lX bytes\nWear leveling: %s%s", st, id, size, wl ? "yes" : "no", blank ? "\nSAVE CHIP IS BLANK (all 0xFF/0x00)" : "");
     snprintf(out, osz,
-        "save chip type (GM9): %s\n"
+        "save chip type (GM9): %s%s\n"
         "save chip ID (GM9): %s\n"
         "save size: 0x%lX (.sav 0x%lX; %s)\n"
         "wear leveling: %s\n"
         "flash content: %s\n",
-        st, id, size, raw_size,
+        st, card2 ? " (CARD2: the save is stored in the cart's own memory, no separate flash chip)" : "", id, size, raw_size,
         (raw_size == size) ? "same size: no wear leveling" : (raw_size == size + 0x2000) ? ".sav = save + 0x2000: wear leveling resolved by GM9" : "unexpected size relation",
         wl ? (wl == 2 ? "present (V2, 1 MiB flash), resolved" : "present (V1), resolved") : "not detected",
         blank ? "BLANK (all 0xFF or 0x00): the game never saved or the save was erased" : "contains data");
     return wl;
+}
+
+// facts for the prompts/report of a digital (SD) title save: no flash chip, no wear leveling, image read as-is
+static void SdInfo(char* out, size_t osz, char* brief, size_t bsz, char drv, const char* path, u32 size) {
+    const char* dn = (drv == 'B') ? "EmuNAND SD" : "SysNAND SD";
+    snprintf(brief, bsz, "SD title save (digital), drive %c:\nNo wear leveling, 0x%lX bytes", drv, size);
+    snprintf(out, osz,
+        "source: SD title save of a digital title (not a cartridge)\r\n"
+        "drive: %c: (%s), read-only; GodMode9 decrypts the save transparently\r\n"
+        "path: %s\r\n"
+        "save image size: 0x%lX (plain DISA container, no wear leveling, no save chip)\r\n",
+        drv, dn, path, size);
 }
 
 // text report: LF -> CRLF
@@ -337,32 +382,34 @@ static bool WriteGenFiles(const char* folder, const AsrGenFile* fl, u32 n, const
 }
 
 static u32 AsrGeneric(const char* base, u64 tid, const char* tidstr, const char* dec_path, const char* sav_path,
-                      const char* priv_path, const char* rom_path) {
+                      const char* priv_path, const char* rom_path, char sd_drv) {
     u8* img = NULL;
     AsrGenResult* G = NULL;
     u32 ret = 1, size = 0, nfail = 0;
     char extra[640], brief[160], nds_path[128];
     int raw_blank = 0;
 
-    if (!tid) {
+    if (!sd_drv && !tid) {
         snprintf(nds_path, sizeof(nds_path), "C:/%s.nds", base);
         ShowPrompt(false, "Advanced save recovery\n \n%s\nNothing was written.", PathExist(nds_path) ?
             "DS / DSi cartridges are not covered\n(3DS cartridge saves only)." : "Could not read the title ID from the\ncart header (not a 3DS cartridge?).");
         return 1;
     }
-    if (!PathExist(sav_path) || !PathExist(priv_path)) {
+    if (!sd_drv && (!PathExist(sav_path) || !PathExist(priv_path))) {
         ShowPrompt(false, "Advanced save recovery\n \nCart save (.sav) or private header\n(-priv.bin) not found.\nNothing was written.");
         return 1;
     }
     if (!PathExist(dec_path)) {
-        ShowPrompt(false, "Advanced save recovery\n \nGodMode9 could not set up the cart\nsave crypto (no %s.dec.sav).\nNothing was written.", base);
+        if (sd_drv) ShowPrompt(false, "Advanced save recovery\n \nSD title save not found:\n%s\nNothing was written.", dec_path);
+        else ShowPrompt(false, "Advanced save recovery\n \nGodMode9 could not set up the cart\nsave crypto (no %s.dec.sav).\nNothing was written.", base);
         return 1;
     }
     char ckpt[200], folder[300], prev_folder[300], ts[20], altmsg[160] = "";
     bool ckpt_exists = false;
     FindCheckpointFolder(ckpt, sizeof(ckpt), tid, rom_path, &ckpt_exists);
-    FlashInfo(extra, sizeof(extra), brief, sizeof(brief), base, FileGetSize(dec_path), &raw_blank);
-    if (!ShowPrompt(true, "Advanced save recovery (generic mode)\n \nTitle ID: %s\n%s\n \nNo special support for this title: all files\nof the save are extracted and checked with\nthe save hash tree only.\nRead the cart save (read-only) and save\nthe files to the Checkpoint folder?", tidstr, brief))
+    if (sd_drv) SdInfo(extra, sizeof(extra), brief, sizeof(brief), sd_drv, dec_path, FileGetSize(dec_path));
+    else FlashInfo(extra, sizeof(extra), brief, sizeof(brief), base, FileGetSize(dec_path), &raw_blank);
+    if (!ShowPrompt(true, "Advanced save recovery (generic mode)\n \nTitle ID: %s\n%s\n \nNo special support for this title: all files\nof the save are extracted and checked with\nthe save hash tree only.\nRead the %s (read-only) and save\nthe files to the Checkpoint folder?", tidstr, brief, sd_drv ? "SD title save" : "cart save"))
         return 1;
 
     img = ReadCartImage(dec_path, &size);
@@ -438,34 +485,43 @@ u32 AdvancedSaveRecovery(const char* path) {
     u32 ret = 1;
     char extra[512] = "";
 
-    if (!(DriveType(path) & DRV_CART) || !GetCartBaseName(base, sizeof(base), path)) {
-        ShowPrompt(false, "Advanced save recovery\n \nPlease select the .sav (or -priv.bin)\nof a 3DS game cart in the GAMECART drive.");
-        return 1;
-    }
-    snprintf(dec_path, sizeof(dec_path), "C:/%s.dec.sav", base);
-    snprintf(priv_path, sizeof(priv_path), "C:/%s-priv.bin", base);
-    snprintf(sav_path, sizeof(sav_path), "C:/%s.sav", base);
-    snprintf(rom_path, sizeof(rom_path), "C:/%s.3ds", base);
-    if (!PathExist(rom_path)) snprintf(rom_path, sizeof(rom_path), "C:/%s.trim.3ds", base);
+    char sd_drv = ParseSdTitleSave(path, &tid);
+    if (sd_drv) {
+        // digital title: the image is the save itself (already decrypted by GM9 on A:/B:); SMDH comes from the title's TMD
+        base[0] = sav_path[0] = priv_path[0] = rom_path[0] = '\0';
+        snprintf(dec_path, sizeof(dec_path), "%s", path);
+        if (GetTitleIdTmdPath(rom_path, tid, sd_drv == 'B') != 0) rom_path[0] = '\0';
+    } else {
+        if (!(DriveType(path) & DRV_CART) || !GetCartBaseName(base, sizeof(base), path)) {
+            ShowPrompt(false, "Advanced save recovery\n \nPlease select the .sav (or -priv.bin)\nof a 3DS game cart in the GAMECART drive,\nor the SD title save (data/00000001.sav)\nof a digital title on A: / B:.");
+            return 1;
+        }
+        snprintf(dec_path, sizeof(dec_path), "C:/%s.dec.sav", base);
+        snprintf(priv_path, sizeof(priv_path), "C:/%s-priv.bin", base);
+        snprintf(sav_path, sizeof(sav_path), "C:/%s.sav", base);
+        snprintf(rom_path, sizeof(rom_path), "C:/%s.3ds", base);
+        if (!PathExist(rom_path)) snprintf(rom_path, sizeof(rom_path), "C:/%s.trim.3ds", base);
 
-    // title ID from the cartridge NCSD header (media ID @ 0x108)
-    u8 ncsd[0x200];
-    if (PathExist(rom_path) && (fvx_qread(rom_path, ncsd, 0, sizeof(ncsd), NULL) == FR_OK) &&
-        (memcmp(ncsd + 0x100, "NCSD", 4) == 0)) tid = getle64(ncsd + 0x108);
+        // title ID from the cartridge NCSD header (media ID @ 0x108)
+        u8 ncsd[0x200];
+        if (PathExist(rom_path) && (fvx_qread(rom_path, ncsd, 0, sizeof(ncsd), NULL) == FR_OK) &&
+            (memcmp(ncsd + 0x100, "NCSD", 4) == 0)) tid = getle64(ncsd + 0x108);
+    }
     snprintf(tidstr, sizeof(tidstr), "%016llX", tid);
 
     const char* game = asr_game_name(tid);
-    if (!game) return AsrGeneric(base, tid, tidstr, dec_path, sav_path, priv_path, rom_path);
-    if (!PathExist(sav_path) || !PathExist(priv_path)) {
+    if (!game) return AsrGeneric(base, tid, tidstr, dec_path, sav_path, priv_path, rom_path, sd_drv);
+    if (!sd_drv && (!PathExist(sav_path) || !PathExist(priv_path))) {
         ShowPrompt(false, "Advanced save recovery\n \nCart save (.sav) or private header\n(-priv.bin) not found.\nNothing was written.");
         return 1;
     }
     if (!PathExist(dec_path)) {
-        ShowPrompt(false, "Advanced save recovery\n \nGodMode9 could not set up the cart\nsave crypto (no %s.dec.sav).\nNothing was written.", base);
+        if (sd_drv) ShowPrompt(false, "Advanced save recovery\n \nSD title save not found:\n%s\nNothing was written.", dec_path);
+        else ShowPrompt(false, "Advanced save recovery\n \nGodMode9 could not set up the cart\nsave crypto (no %s.dec.sav).\nNothing was written.", base);
         return 1;
     }
 
-    if (!ShowPrompt(true, "Advanced save recovery\n \nGame: %s\nTitle ID: %s\n \nRead the cartridge save (read-only),\nextract 'main' and save it to the\nCheckpoint folder?", game, tidstr))
+    if (!ShowPrompt(true, "Advanced save recovery\n \nGame: %s\nTitle ID: %s\n \nRead the %s (read-only),\nextract 'main' and save it to the\nCheckpoint folder?", game, tidstr, sd_drv ? "SD title save" : "cartridge save"))
         return 1;
 
     // read the decrypted save image from the cartridge (GM9 decrypts on-console)
@@ -478,20 +534,25 @@ u32 AdvancedSaveRecovery(const char* path) {
         goto done;
     }
 
-    // cartridge-level diagnostics (sizes only, no key material)
-    u32 raw_size = FileGetSize(sav_path);
-    u32 priv_size = FileGetSize(priv_path);
-    const char* ctype;
-    if (raw_size && size == raw_size) ctype = "CARD2 (no wear leveling; .dec.sav size == .sav size)";
-    else if (raw_size && size + 0x2000 == raw_size) ctype = "SPI flash (wear leveling resolved by GM9; .dec.sav size == .sav size - 0x2000)";
-    else ctype = "unknown (.dec.sav / .sav size relationship unexpected)";
-    snprintf(extra, sizeof(extra),
-        "cartridge: %s\r\n"
-        "C:/%s.sav size: 0x%lX\r\n"
-        "C:/%s.dec.sav size: 0x%lX (image read: 0x%lX)\r\n"
-        "C:/%s-priv.bin size: 0x%lX, present: %s\r\n"
-        "save chip type: %s\r\n",
-        base, base, raw_size, base, size, size, base, priv_size, PathExist(priv_path) ? "yes" : "no", ctype);
+    if (sd_drv) {
+        char brief0[160];
+        SdInfo(extra, sizeof(extra), brief0, sizeof(brief0), sd_drv, dec_path, size);
+    } else {
+        // cartridge-level diagnostics (sizes only, no key material)
+        u32 raw_size = FileGetSize(sav_path);
+        u32 priv_size = FileGetSize(priv_path);
+        const char* ctype;
+        if (raw_size && size == raw_size) ctype = "CARD2 (no wear leveling; .dec.sav size == .sav size)";
+        else if (raw_size && size + 0x2000 == raw_size) ctype = "SPI flash (wear leveling resolved by GM9; .dec.sav size == .sav size - 0x2000)";
+        else ctype = "unknown (.dec.sav / .sav size relationship unexpected)";
+        snprintf(extra, sizeof(extra),
+            "cartridge: %s\r\n"
+            "C:/%s.sav size: 0x%lX\r\n"
+            "C:/%s.dec.sav size: 0x%lX (image read: 0x%lX)\r\n"
+            "C:/%s-priv.bin size: 0x%lX, present: %s\r\n"
+            "save chip type: %s\r\n",
+            base, base, raw_size, base, size, size, base, priv_size, PathExist(priv_path) ? "yes" : "no", ctype);
+    }
     asr_run(img, size, tid, 0, res, AsrProgress);
     free(img); img = NULL;
 

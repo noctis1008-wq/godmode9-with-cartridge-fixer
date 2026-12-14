@@ -21,5 +21,7 @@ Everything here runs on a PC with ASan/UBSan. **Saves, `-priv.bin`, ROMs and ext
 `glue_host.c` compiles the real `asrecovery.c` against minimal stand-ins for the GodMode9 APIs (`gm9stub/`; `C:` and `0:` are plain folders) and drives `AdvancedSaveRecovery()`
 with auto-answered prompts. `test_glue.py` checks the dual output (newest state + "(prev state)" folder, shared conflict prompt, identical states -> one folder), folder naming, file/dir writing, the clash prompt, the report, blank/unformatted/DS/missing-file handling and both partitions.
 
+`test_glue.py` also covers digital (eShop) title saves on fake `A:`/`B:` drives (`$ASR_A`/`$ASR_B`; any write to them is flagged as a violation): generic and Pokémon routing, uppercase/lowercase hex path, missing TMD (fallback title name), missing/garbage save, the menu-entry path shapes (`glue_host --cand <path>`), and the CARD2 wording.
+
     make check      # generic tests + glue tests
     make fuzz       # sanitizer fuzzing of the generic parser

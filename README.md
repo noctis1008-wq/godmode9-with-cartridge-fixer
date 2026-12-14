@@ -32,8 +32,9 @@ Everything from the original Cartridge Fixer 2.00 is unchanged and still availab
 | `__assert_func` replaced by a plain `abort()` (newlib's printed to `stderr` - the null device on the 3DS - and pulled the whole integer printf engine into the ARM9 code region): frees ~10.9 KB of the 512 KB ARM9 code limit | `arm9/source/utils/assertstub.c` |
 | Lua's `stderr` message macro is a no-op (stderr was always discarded on the 3DS); this keeps newlib's second printf engine out of the ARM9 code region, which ASR would otherwise overflow | `arm9/source/lua/lauxlib.h` |
 | **ASR generic mode**: any 3DS cartridge title (no per-title support): automatic flash detection, every file of the save extracted with its folders, each file verified against the IVFC hash tree | `arm9/source/utils/asrcore.c` (generic section), `asrecovery.c` |
+| **ASR for digital (eShop) titles**: the save on the SD card (`[A/B]:/title/00040000/<id>/data/00000001.sav`) is handled like a cartridge save (Pokémon dedicated path or generic mode); CARD2 wording | `asrecovery.c`, `asrcore.c` (default-layout size guard) |
 | Host test harness for the ASR core and glue (synthetic images only) | `tests/asr/` |
-| CI ships `GodMode9_RefFix.firm` and publishes it as a release (version string `build<N>-asr4-<commit>`) | `.github/workflows/ci.yml` |
+| CI ships `GodMode9_RefFix.firm` and publishes it as a release (version string `build<N>-asr5-<commit>`) | `.github/workflows/ci.yml` |
 
 **Notes and risks**
 
@@ -221,6 +222,19 @@ How to use:
 
 Supported games: Pokémon **X, Y, Omega Ruby, Alpha Sapphire** (Gen 6) and **Sun, Moon, Ultra Sun, Ultra Moon** (Gen 7; SPI cartridges with wear leveling).
 
+### Digital (eShop) titles: the save on the SD card (asr5)
+
+ASR also works on the save of a **digitally installed** title. GodMode9 decrypts these saves transparently on the SD drives, so ASR reads a plain DISA container (no wear leveling, no save chip, no `-priv.bin` needed; the 0x10-byte CMAC at the start is ignored).
+
+1. In GodMode9 open `[A:] SYSNAND VIRTUAL` (SysNAND SD data) or `[B:] EMUNAND VIRTUAL` (EmuNAND SD data), then go to
+   `title/00040000/<8 hex digits of the title ID>/data/` (for example `A:/title/00040000/0011c500/data/`, Alpha Sapphire).
+   The file is **`00000001.sav`**. Upper/lower case does not matter.
+2. Press **A** on `00000001.sav` and choose **Advanced save recovery**. The entry only appears for exactly this path shape (`[A|B]:/title/00040000/<8 hex>/data/00000001.sav`).
+3. Everything else works as for a cartridge: Pokémon X/Y/OR/AS/Sun/Moon/Ultra Sun/Ultra Moon digital titles use the dedicated path (`main` + game CRC checks), every other title uses generic mode. The report says "SD title save of a digital title" and the drive. The SD files are only read, never written. The result goes to Checkpoint's folder (`0x<id> <English title>`; the title is read from the title's TMD/SMDH if present, otherwise a fallback name such as "Unknown" is used) exactly like the cartridge output, including the "(prev state)" folder.
+4. Note: the title manager's "Open title folder" opens `content/`, one level next to `data/`; go up once and enter `data/`.
+
+Cartridges whose GodMode9 `.txt` says **CARD2** (all Gen 6 Pokémon cartridges) work as before; prompts and report now say "CARD2" instead of "save chip".
+
 ### Generic mode (any 3DS cartridge title)
 
 If the cartridge is **not** one of the Pokémon titles above, ASR switches to *generic mode* by itself. No per-game support is needed:
@@ -235,7 +249,7 @@ If the cartridge is **not** one of the Pokémon titles above, ASR switches to *g
    - **RECOVERED FROM PREVIOUS COPY (verified)**: the latest copy of some block did not match, but the other (older) DPFS copy does. The data is hash-verified but **older**.
    - **UNVERIFIED**: some bytes match neither copy (or the hash tree / file system metadata themselves could not be trusted). The exact byte ranges are listed in the report; the file is still written (current copy), so you can inspect it, but do not trust those bytes.
      Verification works in 4 KiB hash blocks, so a bad block can also mark neighbouring small files that share the block.
-4. **Salvage is automatic.** If the normal check fails, ASR picks, block by block, between the current and the other DPFS copy using the hashes, and recovers from damaged DIFI/DPFS headers using the second header copy or the default layout. It never claims verification it does not have.
+4. **Salvage is automatic.** If the normal check fails, ASR picks, block by block, between the current and the other DPFS copy using the hashes, and recovers from damaged DIFI/DPFS headers using the second header copy or (only for 1 MiB saves) the default ORAS/XY layout. It never claims verification it does not have.
 5. The report `0:/gm9/out/ASR_<titleid>_<time>.txt` contains the flash facts, the save state used, the log and a per-file table (verdict, size, unverified ranges). The optional diagnostic `.dec.sav` prompt (default: No) is the same as in the Pokémon path.
 
 6. **Newest state + previous state (asr4).** When salvage mode finds two save states (the container keeps the newest and the previous one), ASR now saves **both** if they differ:
@@ -250,7 +264,7 @@ Not covered: **DS / DSi cartridges** (different save format; ASR says so and sto
 semantically damaged by the game itself; for Pokémon titles the dedicated path additionally uses the game's CRC16 blocks and can sometimes prove more than generic mode.
 The Pokémon path and its output are unchanged by generic mode.
 
-> **Status (asr4):** The core was checked on a PC against real Gen 6 data and a real Ultra Moon `main` (39/39 block CRCs).
+> **Status (asr5):** The core was checked on a PC against real Gen 6 data and a real Ultra Moon `main` (39/39 block CRCs).
 > **Hardware verification of this firm is still pending**, in particular on a real Gen 7 cartridge (the Gen 7 save container layout is assumed to equal Gen 6)
 > and salvage on a really corrupted cartridge. If something fails, please share the report file. Your save, `-priv.bin`, ROM and `main` are private: never post them.
 
@@ -288,6 +302,17 @@ The Pokémon path and its output are unchanged by generic mode.
    - レポートにはフォルダごとの表があり、各ファイルに `[same in the other state]`（もう一方と同じ）／`[DIFFERS from the other state]`（異なる）／`[only in this state]`（この状態にだけある）が付くので、ファイルごとにどちらの状態かが分かります。画面の結果表示にも両方のフォルダ名が出ます。
    - 最新状態のファイル一覧がまったく使えない場合は、1つ前の状態がメインになります。
    - 最新の状態をメインにする理由: 汎用モードにはゲームのCRCがないため、ポケモン専用パスのように「最新データは壊れている」と断定して捨てることができません。ポケモン専用パスの動作は変わりません。
+
+#### ダウンロード版（eShop）のセーブ（asr5）
+
+ダウンロード版ソフトのセーブ（SDカード内）にも使えます。GodMode9はA:/B:ドライブでこのセーブを自動的に復号するため、ASRは平文のDISAをそのまま読みます（ウェアレベリングなし・セーブチップなし・`-priv.bin`不要。先頭0x10バイトのCMACは無視します）。
+
+1. GodMode9で `[A:] SYSNAND VIRTUAL`（本体SDデータ）または `[B:] EMUNAND VIRTUAL` を開き、`title/00040000/<タイトルIDの下位8桁>/data/` へ移動します（例: `A:/title/00040000/0011c500/data/` = アルファサファイア）。ファイル名は **`00000001.sav`** です（大文字・小文字は区別しません）。
+2. `00000001.sav` で **A** を押し、**Advanced save recovery** を選びます。メニュー項目は `[A|B]:/title/00040000/<8桁の16進>/data/00000001.sav` という形のパスのときだけ表示されます。
+3. 以降はカートリッジと同じです。ポケモンX/Y/ORAS/SM/USUMのダウンロード版は専用パス（`main`＋ゲームのCRC検査）、それ以外は汎用モードで動きます。レポートには「SD title save of a digital title」とドライブが記載されます。SD上のファイルは読み取りのみで、書き込みません。出力先はカートリッジと同じCheckpointのフォルダ（`0x<id> <英語タイトル>`。タイトル名はそのタイトルのTMD/SMDHから取得し、無い場合は「Unknown」などの代替名）で、「(prev state)」フォルダも同様です。
+4. 注意: タイトルマネージャーの「Open title folder」は `content/` を開きます。`data/` はその一つ隣なので、一つ上に戻って `data/` に入ってください。
+
+GodMode9の`.txt`が **CARD2** と表示するカートリッジ（第6世代のポケモンはすべてCARD2）は従来どおり動作し、画面とレポートに「save chip」ではなく「CARD2」と表示されます。
 
 対象外: **DS／DSiカートリッジ**（セーブ形式が異なります。その旨を表示して終了）。汎用モードはゲームのチェックサムを知らないため、「FULLY VERIFIED」でもゲーム側で壊れている可能性は残ります。ポケモンでは専用パスがゲームのCRC16も使うため、汎用モードより多くを証明できることがあります。ポケモンの処理と出力は汎用モードの追加で変わりません。
 

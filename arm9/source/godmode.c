@@ -1309,7 +1309,7 @@ u32 FileHandlerMenu(char* current_path, u32* cursor, u32* scroll, PaneData** pan
         (strncmp(clipboard->entry[0].path, file_path, 256) != 0)) ?
         (int) ++n_opt : -1;
     int searchdrv = (DriveType(current_path) & DRV_SEARCH) ? ++n_opt : -1;
-    int asrecover = (AsrIsCandidate(file_path) && (n_marked <= 1)) ? ++n_opt : -1; // Advanced save recovery (GAMECART)
+    int asrecover = (AsrIsCandidate(file_path) && (n_marked <= 1)) ? ++n_opt : -1; // Advanced save recovery (GAMECART or digital SD title save A:/B:)
     int titleman = -1;
     if (DriveType(current_path) & DRV_TITLEMAN) {
         // special case: title manager (disable almost everything)
@@ -1512,7 +1512,7 @@ u32 FileHandlerMenu(char* current_path, u32* cursor, u32* scroll, PaneData** pan
         }
         return 0;
     }
-    else if (user_select == asrecover) { // -> Advanced save recovery (Pokemon X/Y/OR/AS/SM/USUM cart save -> Checkpoint main)
+    else if (user_select == asrecover) { // -> Advanced save recovery (3DS cart save or digital SD title save -> Checkpoint)
         AdvancedSaveRecovery(file_path);
         GetDirContents(current_dir, current_path);
         return 0;

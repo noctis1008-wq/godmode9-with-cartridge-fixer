@@ -13,6 +13,10 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t
 #define OUTPUT_PATH "0:/gm9/out"
 #define PRINTF_ARGS(n)
 #define DRV_CART 1
+#define DRV_FAT (1UL<<1)
+#define DRV_ALIAS (1UL<<2)
+#define DRV_SYSNAND (1UL<<3)
+#define DRV_EMUNAND (1UL<<4)
 typedef int FRESULT;
 #define FR_OK 0
 #define FR_DENIED 7
