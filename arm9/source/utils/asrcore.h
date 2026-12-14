@@ -74,3 +74,49 @@ int asr_spi_detect(const uint8_t* raw, uint32_t raw_size);
 
 // Append structural diagnostics (headers, sizes, hash/CRC results, file list; no key material or save contents) to r->log
 void asr_diagnose(const uint8_t* img, uint32_t img_size, uint64_t tid, AsrResult* r);
+
+// ---------------------------------------------------------------------------
+// Generic mode (any 3DS CTR cartridge title, no per-title knowledge)
+// ---------------------------------------------------------------------------
+// Extracts EVERY file of the cart's SAVE file system (both DISA partitions if present) and rates each
+// file only with the IVFC hash tree (no game checksums). Salvage mode is entered automatically.
+#define ASR_GEN_PATH 112
+
+typedef enum {
+    ASR_FV_FULL = 0, // every data block matches its IVFC hash (latest save state)
+    ASR_FV_PREV = 1, // RECOVERED FROM PREVIOUS COPY: hash-verified, but taken from the other DPFS copy (older data)
+    ASR_FV_UNV  = 2, // UNVERIFIED: some bytes could not be checked (see ranges / why)
+} AsrFileVerdict;
+
+enum { ASR_WHY_NONE = 0, ASR_WHY_DATA = 1, ASR_WHY_META = 2, ASR_WHY_TREE = 3, ASR_WHY_TRUNC = 4, ASR_WHY_CHAIN = 5 };
+
+typedef struct {
+    char path[ASR_GEN_PATH];     // relative path, '/' separated ("partB/" prefix for a second partition)
+    uint32_t off, size;          // bytes in AsrGenResult.data (size = extracted bytes)
+    uint32_t decl_size;          // size according to the file system
+    uint32_t unv_bytes;          // number of unverified bytes
+    uint8_t is_dir, verdict, why, n_rng;
+    uint32_t rng[6][2];          // unverified byte ranges {start, length} (the last one may be merged)
+} AsrGenFile;
+
+typedef struct {
+    AsrResult r;                 // mode, verdict, reason, error, log (main/prev stay NULL)
+    AsrGenFile* files;
+    uint32_t n_files, n_dirs, n_full, n_prev, n_unv;
+    uint8_t* data;               // all extracted file bytes
+    uint32_t data_size;
+    char* table;                 // per-file report table (text)
+    char anchor[32];             // save state that was used
+} AsrGenResult;
+
+// returns 0 if a file system was read (files may still be UNVERIFIED), <0 otherwise (see r.error)
+int asr_generic_run(const uint8_t* img, uint32_t img_size, uint64_t tid, int force_salvage,
+                    AsrGenResult* G, AsrProgressFn progress);
+void asr_generic_free(AsrGenResult* G);
+const char* asr_file_verdict_str(int v);
+const char* asr_why_str(int why);
+
+// flash helpers for the report: 0 = data, 1 = all 0xFF (blank), 2 = all 0x00
+int asr_blank_kind(const uint8_t* p, uint32_t n);
+// SPI wear leveling version (1 or 2) of a raw SPI dump, 0 if none
+int asr_spi_version(const uint8_t* raw, uint32_t raw_size);

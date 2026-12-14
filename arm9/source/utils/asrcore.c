@@ -3,6 +3,7 @@
 // License: GPLv2 (same as GodMode9).
 #include "asrcore.h"
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -403,8 +404,8 @@ static U8* fs_read_chain(const Fs* fs, U64 start, U64 size, U64* out_len) {
     return out;
 }
 
-// parse SAVE FS and locate file "main"; 0 on success
-static int fs_parse(Sl l4, Fs* fs) {
+// parse the SAVE header + FS info (also returns the table descriptors); 0 on success
+static int fs_open(Sl l4, Fs* fs, U32 tb[4]) {
     int e = 0;
     memset(fs, 0, sizeof(Fs));
     fs->l4 = l4;
@@ -416,11 +417,23 @@ static int fs_parse(Sl l4, Fs* fs) {
     fs->fat_n = rd32(l4, fi + 0x30, &e);
     fs->data_off = rd64(l4, fi + 0x38, &e);
     U32 data_n = rd32(l4, fi + 0x40, &e);
+    tb[0] = rd32(l4, fi + 0x48, &e); // directory table: first block, max entries
+    tb[1] = rd32(l4, fi + 0x50, &e);
     U32 file_blk = rd32(l4, fi + 0x58, &e);
     U32 file_max = rd32(l4, fi + 0x60, &e);
+    tb[2] = file_blk; tb[3] = file_max;
     if (e) return -1;
     fs->fat = sub(l4, fat_off, ((U64) fs->fat_n + 1) * 8);
     fs->data = sub(l4, fs->data_off, (U64) data_n * fs->data_bs);
+    return 0;
+}
+
+// parse SAVE FS and locate file "main"; 0 on success
+static int fs_parse(Sl l4, Fs* fs) {
+    int e = 0;
+    U32 tb[4];
+    if (fs_open(l4, fs, tb) != 0) return -1;
+    U32 file_blk = tb[2], file_max = tb[3];
     U64 ftab_len = 0;
     U8* ftab = fs_read_chain(fs, file_blk, ((U64) file_max + 2) * 0x30, &ftab_len);
     if (!ftab) return -1;
@@ -496,6 +509,8 @@ static void crc_summary(const U8* m, U32 len, CrcSum* cs) {
 // ---------------------------------------------------------------------------
 typedef struct {
     U64 sec_off, pri_off, tsz, a_doff, a_dsz, a_off, a_sz;
+    U64 b_doff, b_dsz, b_off, b_sz; // partition B (generic mode only)
+    int pcount;
     int active;
     int has_hash;
     U8 hash[32];
@@ -509,6 +524,9 @@ static int parse_disa_header(Sl img, DisaH* H) {
     H->a_doff = rd64(h, 0x28, &e); H->a_dsz = rd64(h, 0x30, &e);
     H->a_off = rd64(h, 0x48, &e); H->a_sz = rd64(h, 0x50, &e);
     H->active = h.p[0x68];
+    H->pcount = (int) rd32(h, 0x08, &e);
+    H->b_doff = rd64(h, 0x38, &e); H->b_dsz = rd64(h, 0x40, &e);
+    H->b_off = rd64(h, 0x58, &e); H->b_sz = rd64(h, 0x60, &e);
     memcpy(H->hash, h.p + 0x6C, 32);
     H->has_hash = 1;
     if (e) return 0;
@@ -1004,21 +1022,22 @@ static int same_main(const Cand* a, const Cand* b) {
     return a->main_len == b->main_len && memcmp(a->main, b->main, a->main_len) == 0;
 }
 
-typedef struct { const char* tag; Geo geo; int has_geo; Sl master; int has_master; int l1sel; int latest; } Anchor;
+typedef struct { const char* tag; Geo geo; int has_geo; Sl master; int has_master; int l1sel; int latest; U64 toff; int inv; } Anchor;
 
-static int salvage_mode(Sl img, AsrResult* r, AsrProgressFn progress) {
+// Reads the DISA header, checks both partition table copies and lists the save states ("anchors") to analyse:
+// latest (verified / unverified / reconstructed from the other table) and previous. Retries with the known
+// ORAS/XY CARD2 layout when the header is unusable. Hp is updated (layout actually used). 0 on success.
+static int make_anchors(Sl img, AsrResult* r, const char* pfx, DisaH* Hp, Anchor* an, int* na_out) {
     U8 h[32];
-    DisaH H;
-    int ret = -1;
+    DisaH H = *Hp;
+    int na = 0;
+    int latest = 0, prev = 1;
     if (!parse_disa_header(img, &H)) {
         default_disa(&H);
         r->disa_header_broken = 1;
-        lg(r, "[salvage] DISA header unreadable -> default ORAS/XY CARD2 layout\n");
+        lg(r, "[%s] DISA header unreadable -> default ORAS/XY CARD2 layout\n", pfx);
     }
     struct { U64 off; int sha_ok; int geo_ok; Geo geo; } tb[2];
-    Anchor an[3];
-    int na = 0;
-    int latest = 0, prev = 1;
   retry_layout:
     na = 0;
     U64 offs2[2] = { H.sec_off, H.pri_off };
@@ -1028,7 +1047,7 @@ static int salvage_mode(Sl img, AsrResult* r, AsrProgressFn progress) {
         tb[t].sha_ok = 0;
         if (H.has_hash) { sha_sl(h, tt); tb[t].sha_ok = memcmp(h, H.hash, 32) == 0; }
         tb[t].geo_ok = parse_difi(sub(tt, H.a_doff, H.a_dsz), &tb[t].geo, 1);
-        lg(r, "[salvage] table 0x%llX: SHA-256 %s, DIFI %s\n", (unsigned long long) offs2[t],
+        lg(r, "[%s] table 0x%llX: SHA-256 %s, DIFI %s\n", pfx, (unsigned long long) offs2[t],
            tb[t].sha_ok ? "OK" : "NG", tb[t].geo_ok ? "OK" : "unreadable");
     }
     int act = (H.active == 1) ? 0 : 1;
@@ -1042,16 +1061,16 @@ static int salvage_mode(Sl img, AsrResult* r, AsrProgressFn progress) {
         lg(r, "  which state is latest is unknown (DISA header broken); main = table 0x%llX, prev state = other\n",
            (unsigned long long) tb[latest].off);
     if (tb[latest].geo_ok && tb[latest].sha_ok) {
-        an[na++] = (Anchor) { "latest", tb[latest].geo, 1, tb[latest].geo.master, 1, tb[latest].geo.l1sel, 1 };
+        an[na++] = (Anchor) { "latest", tb[latest].geo, 1, tb[latest].geo.master, 1, tb[latest].geo.l1sel, 1, tb[latest].off, 0 };
     } else {
         if (tb[latest].geo_ok)
-            an[na++] = (Anchor) { "latest_unverified", tb[latest].geo, 1, tb[latest].geo.master, 1, tb[latest].geo.l1sel, 1 };
+            an[na++] = (Anchor) { "latest_unverified", tb[latest].geo, 1, tb[latest].geo.master, 1, tb[latest].geo.l1sel, 1, tb[latest].off, 0 };
         if (tb[prev].geo_ok)
-            an[na++] = (Anchor) { "latest_reconstructed", tb[prev].geo, 1, tb[prev].geo.master, 0, 1 - tb[prev].geo.l1sel, 1 };
+            an[na++] = (Anchor) { "latest_reconstructed", tb[prev].geo, 1, tb[prev].geo.master, 0, 1 - tb[prev].geo.l1sel, 1, tb[prev].off, 1 };
         lg(r, "  latest partition table is damaged\n");
     }
     if (tb[prev].geo_ok)
-        an[na++] = (Anchor) { "previous", tb[prev].geo, 1, tb[prev].geo.master, 1, tb[prev].geo.l1sel, 0 };
+        an[na++] = (Anchor) { "previous", tb[prev].geo, 1, tb[prev].geo.master, 1, tb[prev].geo.l1sel, 0, tb[prev].off, 0 };
     if (!na && !r->disa_header_broken) {
         // C-port extension (python stops here): the DISA header parsed but points to garbage
         // -> retry with the known ORAS/XY CARD2 layout
@@ -1065,6 +1084,17 @@ static int salvage_mode(Sl img, AsrResult* r, AsrProgressFn progress) {
         snprintf(r->error, sizeof(r->error), "both partition tables unreadable (DIFI broken)");
         return -1;
     }
+    *Hp = H;
+    *na_out = na;
+    return 0;
+}
+
+static int salvage_mode(Sl img, AsrResult* r, AsrProgressFn progress) {
+    DisaH H;
+    Anchor an[3];
+    int na = 0, ret = -1;
+    memset(&H, 0, sizeof(H));
+    if (make_anchors(img, r, "salvage", &H, an, &na) != 0) return -1;
     Cand cands[MAX_CANDS];
     int nc = 0;
     memset(cands, 0, sizeof(cands));
@@ -1543,4 +1573,500 @@ int asr_spi_unmap(const uint8_t* raw, uint32_t raw_size, uint8_t* out, uint32_t*
     if (info) { info[0] = v; info[1] = ho; info[2] = applied; info[3] = flush; info[4] = minrc; info[5] = unused; }
     free(ent);
     return 0;
+}
+
+// ---------------------------------------------------------------------------
+// generic mode: every file of the SAVE file system, rated by the IVFC hash tree only
+// ---------------------------------------------------------------------------
+#define GEN_MAX_ENTRIES 4096
+#define GEN_MAX_FILE    0x4000000U
+#define GEN_MAX_DATA    0x4000000U
+
+typedef struct {
+    AsrGenFile* f;
+    U32 n, cap;
+    U8* data;
+    U32 dlen, dcap;
+    U32 n_full, n_prev, n_unv, unv_bytes;
+    int a_ok;     // partition A (the save data) was read
+    int meta_bad; // file system metadata or the hash tree could not be verified in some partition
+    int clean;    // no IVFC mismatch anywhere (normal mode result)
+} GenSet;
+
+static void gs_free(GenSet* s) { free(s->f); free(s->data); memset(s, 0, sizeof(*s)); }
+
+static AsrGenFile* gs_add(GenSet* s) {
+    if (s->n >= GEN_MAX_ENTRIES) return NULL;
+    if (s->n == s->cap) {
+        U32 nc = s->cap ? s->cap * 2 : 32;
+        AsrGenFile* t = (AsrGenFile*) realloc(s->f, nc * sizeof(AsrGenFile));
+        if (!t) return NULL;
+        s->f = t; s->cap = nc;
+    }
+    AsrGenFile* f = &s->f[s->n++];
+    memset(f, 0, sizeof(*f));
+    return f;
+}
+
+static int gs_reserve(GenSet* s, U32 n, U32* off) {
+    if (n > GEN_MAX_DATA - s->dlen) return 0;
+    if (s->dlen + n > s->dcap) {
+        U32 nc = s->dcap ? s->dcap * 2 : 0x10000;
+        while (nc < s->dlen + n) nc *= 2;
+        U8* t = (U8*) realloc(s->data, nc);
+        if (!t) return 0;
+        s->data = t; s->dcap = nc;
+    }
+    memset(s->data + s->dlen, 0, n);
+    *off = s->dlen;
+    s->dlen += n;
+    return 1;
+}
+
+static void add_range(AsrGenFile* f, U64 start, U64 len) {
+    f->unv_bytes += (U32) len;
+    if (f->n_rng && f->rng[f->n_rng - 1][0] + f->rng[f->n_rng - 1][1] == start) { f->rng[f->n_rng - 1][1] += (U32) len; return; }
+    if (f->n_rng < 6) { f->rng[f->n_rng][0] = (U32) start; f->rng[f->n_rng][1] = (U32) len; f->n_rng++; return; }
+    f->rng[5][1] = (U32) (start + len - f->rng[5][0]); // out of slots: widen the last range
+}
+
+typedef struct {
+    GenSet* s;
+    Sl l4;
+    U8* bq;           // per IVFC L4 block: bit0 = not verified, bit1 = taken from the other DPFS copy
+    U32 nb4, sh4;
+    Fs fs;
+    int tree_bad, meta_unv, meta_rec;
+    const char* pfx;
+    U32 dir_max, file_max, visited;
+    U8* dtab; U64 dlen;
+    U8* ftab; U64 flen;
+} GCtx;
+
+static U8 gq_range(const GCtx* g, U64 off, U64 len) {
+    if (!len) return 0;
+    U64 b0 = off >> g->sh4, b1 = (off + len - 1) >> g->sh4;
+    U8 q = 0;
+    if (b1 >= g->nb4) { q = 1; if (b0 >= g->nb4) return q; b1 = g->nb4 - 1; }
+    for (U64 b = b0; b <= b1; b++) q |= g->bq[b];
+    return q;
+}
+
+static U8 chain_q(const GCtx* g, U32 start) {
+    U32 nb = 0;
+    U32* bl = fs_chain(&g->fs, start, &nb);
+    if (!bl) return 1;
+    U8 q = 0;
+    for (U32 i = 0; i < nb; i++) q |= gq_range(g, g->fs.data_off + (U64) bl[i] * g->fs.data_bs, g->fs.data_bs);
+    free(bl);
+    return q;
+}
+
+static void gen_name(char* out, const U8* nm, U32 idx) {
+    int n = 16, o = 0;
+    while (n > 0 && nm[n - 1] == 0) n--;
+    for (int i = 0; i < n; i++) {
+        U8 c = nm[i];
+        out[o++] = (c < 0x20 || c > 0x7E || strchr("\\/:*?\"<>|", c)) ? '_' : (char) c;
+    }
+    out[o] = 0;
+    if (o && (out[o - 1] == '.' || out[o - 1] == ' ')) out[o - 1] = '_';
+    if (!o || !strcmp(out, ".") || !strcmp(out, "..")) snprintf(out, 20, "_entry%lu", (unsigned long) idx);
+}
+
+// verdict of one file from its block flags
+static void gen_rate(const GCtx* g, AsrGenFile* f, U8 q, int why) {
+    if (!why && (q & 1)) why = ASR_WHY_DATA;
+    if (!why && g->meta_unv) why = ASR_WHY_META;
+    if (!why && g->tree_bad) why = ASR_WHY_TREE;
+    f->why = (U8) why;
+    if (why) { f->verdict = ASR_FV_UNV; g->s->n_unv++; g->s->unv_bytes += f->unv_bytes; }
+    else if ((q & 2) || g->meta_rec) { f->verdict = ASR_FV_PREV; g->s->n_prev++; }
+    else { f->verdict = ASR_FV_FULL; g->s->n_full++; }
+}
+
+static void gen_file(GCtx* g, const char* path, U32 first, U64 size) {
+    GenSet* s = g->s;
+    AsrGenFile* f = gs_add(s);
+    if (!f) return;
+    snprintf(f->path, sizeof(f->path), "%s%s", g->pfx, path);
+    U64 decl = (size > GEN_MAX_FILE) ? GEN_MAX_FILE : size;
+    f->decl_size = (U32) decl;
+    U32 nb = 0, bs = g->fs.data_bs;
+    U32* bl = NULL;
+    int why = 0;
+    if (decl && first != 0x80000000u) {
+        bl = fs_chain(&g->fs, first, &nb);
+        if (!bl) why = ASR_WHY_CHAIN;
+    }
+    U64 take = decl;
+    if (take > (U64) nb * bs) take = (U64) nb * bs;
+    U32 off = 0;
+    U8 q = 0;
+    if (take && !gs_reserve(s, (U32) take, &off)) { free(bl); s->n--; return; }
+    f->off = off; f->size = (U32) take;
+    for (U64 i = 0; i * bs < take; i++) {
+        U64 co = (U64) bl[i] * bs, n = take - i * bs;
+        if (n > bs) n = bs;
+        Sl x = sub(g->fs.data, co, n);
+        memcpy(s->data + off + i * bs, x.p, x.n);
+        U8 cq = gq_range(g, g->fs.data_off + co, n);
+        if (x.n < n) cq |= 1;
+        if (cq & 1) add_range(f, i * bs, n);
+        q |= cq;
+    }
+    if (take < decl) { add_range(f, take, decl - take); if (!why) why = ASR_WHY_TRUNC; }
+    free(bl);
+    gen_rate(g, f, q, why);
+}
+
+static void gen_dir_entry(GCtx* g, const char* path) {
+    AsrGenFile* f = gs_add(g->s);
+    if (!f) return;
+    snprintf(f->path, sizeof(f->path), "%s%s", g->pfx, path);
+    f->is_dir = 1;
+}
+
+static U32 le32(const U8* p) { return (U32) p[0] | ((U32) p[1] << 8) | ((U32) p[2] << 16) | ((U32) p[3] << 24); }
+
+static void gen_walk(GCtx* g, U32 d, char* path, int plen, int depth) {
+    U32 maxd = g->dir_max + 1, maxf = g->file_max + 1;
+    if (!d || d > maxd || (U64) (d + 1) * 0x28 > g->dlen || depth > 10 || plen > ASR_GEN_PATH - 40) return;
+    const U8* de = g->dtab + (U64) d * 0x28;
+    U32 f = le32(de + 0x1C);
+    while (f && f <= maxf && (U64) (f + 1) * 0x30 <= g->flen && ++g->visited <= maxd + maxf + 4) {
+        const U8* fe = g->ftab + (U64) f * 0x30;
+        char nm[24];
+        gen_name(nm, fe + 4, f);
+        snprintf(path + plen, ASR_GEN_PATH - plen, "%s", nm);
+        gen_file(g, path, le32(fe + 0x1C), (U64) le32(fe + 0x20) | ((U64) le32(fe + 0x24) << 32));
+        f = le32(fe + 0x14);
+    }
+    U32 sd = le32(de + 0x18);
+    while (sd && sd <= maxd && (U64) (sd + 1) * 0x28 <= g->dlen && ++g->visited <= maxd + maxf + 4) {
+        const U8* se = g->dtab + (U64) sd * 0x28;
+        char nm[24];
+        gen_name(nm, se + 4, sd);
+        int l = plen + snprintf(path + plen, ASR_GEN_PATH - plen, "%s", nm);
+        gen_dir_entry(g, path);
+        path[l++] = '/'; path[l] = 0;
+        gen_walk(g, sd, path, l, depth + 1);
+        path[plen] = 0;
+        sd = le32(se + 0x14);
+    }
+}
+
+// raw (non SAVE) partition payload: one file
+static void gen_raw(GCtx* g, const char* name, U64 want) {
+    GenSet* s = g->s;
+    AsrGenFile* f = gs_add(s);
+    if (!f) return;
+    snprintf(f->path, sizeof(f->path), "%s%s", g->pfx, name);
+    U64 take = g->l4.n < want ? g->l4.n : want;
+    if (take > GEN_MAX_FILE) take = GEN_MAX_FILE;
+    U32 off = 0;
+    if (take && !gs_reserve(s, (U32) take, &off)) { s->n--; return; }
+    if (take) memcpy(s->data + off, g->l4.p, take);
+    f->off = off; f->size = f->decl_size = (U32) take;
+    U8 q = 0;
+    for (U32 b = 0; b < g->nb4; b++) {
+        q |= g->bq[b];
+        if (g->bq[b] & 1) add_range(f, (U64) b << g->sh4, 1ULL << g->sh4);
+    }
+    gen_rate(g, f, q, 0);
+}
+
+// One DISA partition: DPFS selection (+ automatic salvage), IVFC verification, file extraction.
+// 0 = read, -1 = unusable, -2 = out of memory.
+static int gen_partition(GenSet* s, AsrResult* r, Sl img, U64 p_off, U64 p_sz, const Geo* geo, int l1sel, Sl master,
+                         int has_master, int salvage, int old_state, const char* pfx, const char* tag, U32* ivng_out) {
+    Part P;
+    for (int i = 0; i < 4; i++) if (geo->lv[i].g < 7 || geo->lv[i].g > 20) { lg(r, "  [%s] IVFC geometry unusable\n", tag); return -1; }
+    if (geo->dl[2].s > img.n || geo->dl[2].s == 0 || geo->lv[3].s > MAX_LEVEL_SIZE) {
+        lg(r, "  [%s] DPFS geometry unusable\n", tag); return -1;
+    }
+    if (!part_init(&P, img, p_off, p_sz, geo)) return -2;
+    if (P.nb3 > 0x100000) { part_free(&P); lg(r, "  [%s] DPFS geometry unusable\n", tag); return -1; }
+    U32 nb = P.nb3, sh4 = geo->lv[3].g;
+    U64 bs4 = 1ULL << sh4, o4 = geo->lv[3].o, s4 = geo->lv[3].s;
+    U32 nb4 = (U32) ((s4 + bs4 - 1) >> sh4);
+    GCtx g;
+    memset(&g, 0, sizeof(g));
+    U8* cur_sel = (U8*) malloc(nb + 1);
+    U8* sel = (U8*) malloc(nb + 1);
+    U8* status = (U8*) malloc(nb + 1);
+    U8* L3buf = (U8*) malloc(P.s3 ? P.s3 : 1);
+    g.bq = (U8*) calloc(nb4 + 1, 1);
+    int ret = -2;
+    if (!cur_sel || !sel || !status || !L3buf || !g.bq || nb4 > 0x100000 || nb > 0x100000) goto out;
+    selection(&P, l1sel, -1, -1, cur_sel);
+    int tree_ng = 0;
+    if (salvage) {
+        if (salvage_partition(&P, cur_sel, sel, status, master, has_master, &tree_ng, L3buf) != 0) goto out;
+    } else {
+        memcpy(sel, cur_sel, nb);
+    }
+    IvRes iv[4];
+    ivfc_eval(&P, sel, master, has_master, L3buf, iv);
+    U32 ivng = iv[0].ng + iv[1].ng + iv[2].ng + iv[3].ng;
+    U32 flips = 0;
+    for (U32 j = 0; j < nb; j++) flips += (sel[j] != cur_sel[j]);
+    *ivng_out += ivng;
+    lg(r, "  [%s] IVFC ok/ng/unhashed: L1 %lu/%lu/%lu L2 %lu/%lu/%lu L3 %lu/%lu/%lu L4 %lu/%lu/%lu; DPFS blocks %lu, other copy used for %lu%s\n", tag,
+       (unsigned long) iv[0].ok, (unsigned long) iv[0].ng, (unsigned long) iv[0].zero,
+       (unsigned long) iv[1].ok, (unsigned long) iv[1].ng, (unsigned long) iv[1].zero,
+       (unsigned long) iv[2].ok, (unsigned long) iv[2].ng, (unsigned long) iv[2].zero,
+       (unsigned long) iv[3].ok, (unsigned long) iv[3].ng, (unsigned long) iv[3].zero,
+       (unsigned long) nb, (unsigned long) flips, has_master ? "" : "; master hash unavailable");
+    {
+        U64 n3 = assemble(&P, sel, L3buf);
+        Sl L3 = { L3buf, n3 };
+        Sl l4 = level_bytes(&P, L3, 3);
+        Sl l3h = level_bytes(&P, L3, 2);
+        g.s = s; g.l4 = l4; g.nb4 = nb4; g.sh4 = sh4; g.pfx = pfx;
+        g.tree_bad = !has_master || (iv[0].ng + iv[1].ng + iv[2].ng) != 0;
+        for (U32 b = 0; b < nb4; b++) {
+            int st = hash_status(l4, b, bs4, l3h);
+            U8 q = 0;
+            if (st == H_NG || (st == H_ZERO && !is_zero(sub(l4, (U64) b << sh4, bs4).p, sub(l4, (U64) b << sh4, bs4).n))) q |= 1;
+            if (!geo->ext_l4) {
+                U64 j0 = (o4 + ((U64) b << sh4)) / P.bs3, j1 = (o4 + ((U64) (b + 1) << sh4) - 1) / P.bs3;
+                for (U64 j = j0; j <= j1 && j < nb; j++) if (sel[j] != cur_sel[j]) q |= 2;
+            }
+            g.bq[b] = q;
+        }
+        U32 tb[4];
+        if (fs_open(l4, &g.fs, tb) != 0) {
+            if (l4.n >= 4 && memcmp(l4.p, "SAVE", 4) == 0) { lg(r, "  [%s] SAVE header present but unreadable\n", tag); ret = -1; goto out; }
+            lg(r, "  [%s] no SAVE file system in this partition -> extracting the raw IVFC data\n", tag);
+            g.meta_rec = old_state;
+            if (g.tree_bad) s->meta_bad = 1;
+            char nm[24];
+            snprintf(nm, sizeof(nm), "partition_%s.bin", tag);
+            gen_raw(&g, nm, s4);
+            ret = 0;
+            goto out;
+        }
+        if (g.fs.data_bs < 0x80 || g.fs.data_bs > 0x10000 || (g.fs.data_bs & (g.fs.data_bs - 1)) || g.fs.fat_n > 0x100000 ||
+            tb[1] > 0x10000 || tb[3] > 0x10000) {
+            lg(r, "  [%s] SAVE FS parameters implausible\n", tag); ret = -1; goto out;
+        }
+        g.dir_max = tb[1]; g.file_max = tb[3];
+        g.dtab = fs_read_chain(&g.fs, tb[0], ((U64) g.dir_max + 2) * 0x28, &g.dlen);
+        g.ftab = fs_read_chain(&g.fs, tb[2], ((U64) g.file_max + 2) * 0x30, &g.flen);
+        if (!g.dtab || !g.ftab) { lg(r, "  [%s] directory/file table chain broken\n", tag); ret = -1; goto out; }
+        U8 mq = gq_range(&g, 0, g.fs.data_off) | chain_q(&g, tb[0]) | chain_q(&g, tb[2]);
+        g.meta_unv = mq & 1; g.meta_rec = ((mq >> 1) & 1) | old_state;
+        if (g.meta_unv || g.tree_bad) s->meta_bad = 1;
+        if (g.meta_unv) lg(r, "  [%s] FS metadata (header/FAT/tables) failed IVFC verification\n", tag);
+        char path[ASR_GEN_PATH];
+        path[0] = 0;
+        U32 n0 = s->n;
+        gen_walk(&g, 1, path, 0, 0);
+        lg(r, "  [%s] SAVE FS: block size 0x%lX, %lu entries listed (max dirs %lu, files %lu)\n", tag, (unsigned long) g.fs.data_bs,
+           (unsigned long) (s->n - n0), (unsigned long) g.dir_max, (unsigned long) g.file_max);
+        ret = 0;
+    }
+out:
+    free(g.dtab); free(g.ftab); free(g.bq);
+    free(cur_sel); free(sel); free(status); free(L3buf);
+    part_free(&P);
+    return ret;
+}
+
+// run partition A (and B if the DISA header has one) for one save state
+static int gen_anchor(GenSet* s, AsrResult* r, Sl img, const DisaH* H, const Anchor* a, int salvage, U32* ivng) {
+    char tag[8];
+    *ivng = 0;
+    int ra = gen_partition(s, r, img, H->a_off, H->a_sz, &a->geo, a->l1sel, a->master, a->has_master, salvage, !a->latest, "", "A", ivng);
+    s->a_ok = (ra == 0);
+    if (ra == -2) return -2;
+    if (H->pcount > 1 && s->a_ok) {
+        Geo gb;
+        snprintf(tag, sizeof(tag), "B");
+        if (parse_difi(sub(sub(img, a->toff, H->tsz), H->b_doff, H->b_dsz), &gb, 1)) {
+            int rb = gen_partition(s, r, img, H->b_off, H->b_sz, &gb, a->inv ? 1 - gb.l1sel : gb.l1sel, gb.master,
+                                   a->has_master, salvage, !a->latest, "partB/", tag, ivng);
+            if (rb == -2) return -2;
+            if (rb != 0) *ivng += 1;
+        } else {
+            lg(r, "  [B] partition B descriptor unreadable\n");
+            *ivng += 1;
+        }
+    }
+    return 0;
+}
+
+int asr_blank_kind(const uint8_t* p, uint32_t n) {
+    if (!n) return 0;
+    uint8_t a = p[0];
+    if (a != 0xFF && a != 0x00) return 0;
+    for (uint32_t i = 1; i < n; i++) if (p[i] != a) return 0;
+    return a == 0xFF ? 1 : 2;
+}
+
+int asr_spi_version(const uint8_t* raw, uint32_t raw_size) {
+    if (raw_size < 0x3000 || (raw_size % 0x1000)) return 0;
+    WlEnt* ent = (WlEnt*) malloc(sizeof(WlEnt) * (raw_size / 0x1000));
+    if (!ent) return 0;
+    U32 a, b, c, d; int v = 0;
+    int ok = wl_parse(raw, raw_size, 0, ent, &a, &v, &b, &c, &d) || wl_parse(raw, raw_size, 0x1000, ent, &a, &v, &b, &c, &d);
+    free(ent);
+    return ok ? v : 0;
+}
+
+const char* asr_file_verdict_str(int v) {
+    return v == ASR_FV_FULL ? "FULLY VERIFIED" : v == ASR_FV_PREV ? "RECOVERED FROM PREVIOUS COPY (verified)" : "UNVERIFIED";
+}
+
+const char* asr_why_str(int why) {
+    switch (why) {
+        case ASR_WHY_DATA: return "data blocks do not match the IVFC hashes";
+        case ASR_WHY_META: return "file system metadata could not be verified";
+        case ASR_WHY_TREE: return "IVFC hash tree itself could not be verified";
+        case ASR_WHY_TRUNC: return "file data is shorter than its size (broken block chain)";
+        case ASR_WHY_CHAIN: return "block chain is broken, nothing extracted";
+        default: return "";
+    }
+}
+
+static void tp(AsrGenResult* G, size_t* len, size_t* cap, const char* fmt, ...) {
+    char b[320];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if ((size_t) n >= sizeof(b)) n = sizeof(b) - 1;
+    if (*len + n + 1 > *cap) {
+        size_t nc = *cap ? *cap * 2 : 2048;
+        while (nc < *len + n + 1) nc *= 2;
+        char* t = (char*) realloc(G->table, nc);
+        if (!t) return;
+        G->table = t; *cap = nc;
+    }
+    memcpy(G->table + *len, b, n);
+    *len += n;
+    G->table[*len] = 0;
+}
+
+// FAT is case-insensitive: entries whose path equals an earlier one (ignoring case) get a "~N" suffix
+static void gen_dedupe(AsrGenResult* G) {
+    for (U32 i = 1; i < G->n_files; i++)
+        for (U32 j = 0; j < i; j++)
+            if (!strcasecmp(G->files[i].path, G->files[j].path)) {
+                size_t l = strlen(G->files[i].path);
+                if (l > ASR_GEN_PATH - 12) l = ASR_GEN_PATH - 12;
+                snprintf(G->files[i].path + l, 12, "~%u", (unsigned) (i & 0xFFFF));
+                j = (U32) -1;
+            }
+}
+
+static void gen_table(AsrGenResult* G) {
+    size_t len = 0, cap = 0;
+    tp(G, &len, &cap, "files: %lu (%lu directories): %lu FULLY VERIFIED, %lu RECOVERED FROM PREVIOUS COPY (verified), %lu UNVERIFIED\n",
+       (unsigned long) (G->n_files - G->n_dirs), (unsigned long) G->n_dirs, (unsigned long) G->n_full, (unsigned long) G->n_prev, (unsigned long) G->n_unv);
+    for (U32 i = 0; i < G->n_files; i++) {
+        const AsrGenFile* f = &G->files[i];
+        if (i >= 400) { tp(G, &len, &cap, "  ... %lu more entries not listed\n", (unsigned long) (G->n_files - i)); break; }
+        if (f->is_dir) { tp(G, &len, &cap, "  %-12s %s/\n", "(directory)", f->path); continue; }
+        tp(G, &len, &cap, "  %-12s 0x%08lX  %s\n", f->verdict == ASR_FV_FULL ? "VERIFIED" : f->verdict == ASR_FV_PREV ? "PREV-COPY" : "UNVERIFIED",
+           (unsigned long) f->size, f->path);
+        if (f->decl_size != f->size) tp(G, &len, &cap, "      declared size 0x%lX, extracted 0x%lX\n", (unsigned long) f->decl_size, (unsigned long) f->size);
+        if (f->verdict == ASR_FV_UNV) {
+            tp(G, &len, &cap, "      why: %s; unverified bytes: %lu\n", asr_why_str(f->why), (unsigned long) f->unv_bytes);
+            for (int k = 0; k < f->n_rng; k++)
+                tp(G, &len, &cap, "      unverified range 0x%lX-0x%lX\n", (unsigned long) f->rng[k][0], (unsigned long) (f->rng[k][0] + f->rng[k][1] - 1));
+        }
+    }
+}
+
+int asr_generic_run(const uint8_t* img_p, uint32_t img_size, uint64_t tid, int force_salvage,
+                    AsrGenResult* G, AsrProgressFn progress) {
+    memset(G, 0, sizeof(*G));
+    AsrResult* r = &G->r;
+    r->verdict = ASR_V_FAILED;
+    Sl img = { img_p, img_size };
+    lg(r, "generic mode: title %016llX, save image 0x%lX bytes\n", (unsigned long long) tid, (unsigned long) img_size);
+    int bk = asr_blank_kind(img_p, img_size);
+    if (bk) { snprintf(r->error, sizeof(r->error), "save image is blank (all 0x%02X): nothing to recover", bk == 1 ? 0xFF : 0x00); return -1; }
+    int magic = img_size >= 0x104 && memcmp(img_p + 0x100, "DISA", 4) == 0;
+    lg(r, "DISA magic at 0x100: %s\n", magic ? "present" : "MISSING");
+    DisaH H;
+    Anchor an[3];
+    int na = 0;
+    memset(&H, 0, sizeof(H));
+    if (img_size < 0x2000 || make_anchors(img, r, "disa", &H, an, &na) != 0) {
+        if (!r->error[0] || img_size < 0x2000) snprintf(r->error, sizeof(r->error), "no usable DISA save container%s", magic ? "" : " (unformatted save, wrong key/private header, or not a 3DS CTR save)");
+        else if (!magic) snprintf(r->error + strlen(r->error), sizeof(r->error) - strlen(r->error), "; no DISA magic: unformatted save or wrong key/private header");
+        return -1;
+    }
+    lg(r, "DISA: %d partition(s), %d save state(s) to analyse\n", H.pcount > 1 ? 2 : 1, na);
+    GenSet best;
+    memset(&best, 0, sizeof(best));
+    int best_a = -1;
+    U32 ivng = 0;
+    int mode_normal = 0;
+    if (!force_salvage && !strcmp(an[0].tag, "latest")) {
+        prog(progress, "Reading save file system...");
+        GenSet t;
+        memset(&t, 0, sizeof(t));
+        if (gen_anchor(&t, r, img, &H, &an[0], 0, &ivng) == -2) { gs_free(&t); snprintf(r->error, sizeof(r->error), "out of memory"); return -1; }
+        if (t.a_ok && ivng == 0) { best = t; best_a = 0; mode_normal = 1; }
+        else {
+            lg(r, "normal mode not clean (%s) -> automatic salvage mode\n", t.a_ok ? "IVFC hash mismatch" : "SAVE file system unreadable");
+            gs_free(&t);
+        }
+    }
+    if (best_a < 0) {
+        for (int a = 0; a < na; a++) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "Salvage: analysing state %d/%d...", a + 1, na);
+            prog(progress, msg);
+            lg(r, "[salvage_%s]\n", an[a].tag);
+            GenSet t;
+            memset(&t, 0, sizeof(t));
+            if (gen_anchor(&t, r, img, &H, &an[a], 1, &ivng) == -2) { gs_free(&t); gs_free(&best); snprintf(r->error, sizeof(r->error), "out of memory"); return -1; }
+            int better = t.a_ok && (best_a < 0 || t.meta_bad < best.meta_bad || (t.meta_bad == best.meta_bad &&
+                         (t.n_unv < best.n_unv || (t.n_unv == best.n_unv && t.unv_bytes < best.unv_bytes))));
+            if (better) { gs_free(&best); best = t; best_a = a; } else gs_free(&t);
+        }
+    }
+    r->mode = mode_normal ? ASR_MODE_NORMAL : ASR_MODE_SALVAGE;
+    if (best_a < 0) {
+        snprintf(r->error, sizeof(r->error), "SAVE file system unreadable in every save state");
+        return -1;
+    }
+    snprintf(G->anchor, sizeof(G->anchor), "%s", mode_normal ? "latest" : an[best_a].tag);
+    snprintf(r->best_tag, sizeof(r->best_tag), "%s", G->anchor);
+    G->files = best.f; G->n_files = best.n; G->data = best.data; G->data_size = best.dlen;
+    G->n_full = best.n_full; G->n_prev = best.n_prev; G->n_unv = best.n_unv;
+    int meta_bad = best.meta_bad;
+    for (U32 i = 0; i < G->n_files; i++) G->n_dirs += G->files[i].is_dir;
+    r->used_previous_state = !(mode_normal || an[best_a].latest);
+    if (meta_bad && !G->n_unv) {
+        r->verdict = ASR_V_PARTIAL;
+        snprintf(r->reason, sizeof(r->reason), "file system metadata / hash tree could not be verified: the file list may be incomplete");
+    } else if (G->n_unv) {
+        r->verdict = ASR_V_PARTIAL;
+        snprintf(r->reason, sizeof(r->reason), "%lu file(s) UNVERIFIED (IVFC hash tree only, no game knowledge)", (unsigned long) G->n_unv);
+    } else if (G->n_prev) {
+        r->verdict = ASR_V_PARTIAL;
+        snprintf(r->reason, sizeof(r->reason), "all files verified, but %lu file(s) come from the previous copy (older data)", (unsigned long) G->n_prev);
+    } else if (r->disa_header_broken || r->used_previous_state || (!mode_normal && strcmp(an[best_a].tag, "latest") != 0)) {
+        r->verdict = ASR_V_PARTIAL;
+        snprintf(r->reason, sizeof(r->reason), "all files verified, but the save state used is not confirmed to be the latest (damaged DISA header/table)");
+    } else {
+        r->verdict = ASR_V_FULL;
+        snprintf(r->reason, sizeof(r->reason), "every data block matches the IVFC hash tree");
+    }
+    gen_dedupe(G);
+    gen_table(G);
+    return 0;
+}
+
+void asr_generic_free(AsrGenResult* G) {
+    free(G->files); free(G->data); free(G->table);
+    G->files = NULL; G->data = NULL; G->table = NULL;
+    free(g_scratch); g_scratch = NULL; g_scratch_size = 0;
 }

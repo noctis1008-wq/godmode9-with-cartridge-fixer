@@ -1,2 +1,8 @@
 asr_host
+gen_host
+gen_host_asan
+glue_host
 out/
+__pycache__/
+*.sav
+*.bin
