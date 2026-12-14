@@ -1,10 +1,10 @@
-> **This is a modified version: GodMode9 Cartridge Fixer + "Fix with reference image" (RefFix).**
+> **This is a modified version: GodMode9 Cartridge Fixer + "Fix with reference image" (RefFix) + "Advanced save recovery" (ASR).**
 > It is based on [skawo/GodMode9-with-Cartridge-Fixer](https://github.com/skawo/GodMode9-with-Cartridge-Fixer) 2.00,
 > which is based on [d0k3/GodMode9](https://github.com/d0k3/GodMode9). All credit for those goes to their authors.
 > The additions are **experimental and not yet proven on real hardware**: a full repair confirmed by Verify has not
 > been completed yet. Use it only on cartridges that are already broken, and keep your own backups.
 > Download: [GodMode9_RefFix.firm](https://github.com/noctis1008-wq/godmode9-with-cartridge-fixer/releases/latest/download/GodMode9_RefFix.firm)
-> · [What changed](#changes-in-this-version-reffix) · Japanese summary: [日本語](#日本語の概要)
+> · [What changed](#changes-in-this-version-reffix) · [Advanced save recovery](#advanced-save-recovery-asr--セーブデータ高度復旧) · Japanese summary: [日本語](#日本語の概要)
 
 <h1>Nintendo 3DS Cartridge Fixer</h1>
 
@@ -28,7 +28,10 @@ Everything from the original Cartridge Fixer 2.00 is unchanged and still availab
 | Detailed log in `SD:/luma/payloads/log/`; file browser starts in `SD:/luma/payloads/hash/` | `cartfixref.c` |
 | `CTR_GetRefreshCount()` | `arm9/source/gamecart/command_ctr.c/.h` |
 | Host unit tests for the engine and the `.crh` format | `tests/cartref/` |
-| CI ships `GodMode9_RefFix.firm` and publishes it as a release | `.github/workflows/ci.yml` |
+| **Advanced save recovery (ASR)**: reads the save of a Pokémon cartridge (X/Y/OR/AS/Sun/Moon/Ultra Sun/Ultra Moon) and writes the game's `main` to Checkpoint's save folder, switching to salvage mode if the save is damaged ([details](#advanced-save-recovery-asr--セーブデータ高度復旧)) | `arm9/source/utils/asrcore.c/.h` (parsing and recovery), `arm9/source/utils/asrecovery.c/.h` (GodMode9 front end), `arm9/source/godmode.c` (menu) |
+| Lua's `stderr` message macro is a no-op (stderr was always discarded on the 3DS); this keeps newlib's second printf engine out of the ARM9 code region, which ASR would otherwise overflow | `arm9/source/lua/lauxlib.h` |
+| Host test harness for the ASR core | `tests/asr/` |
+| CI ships `GodMode9_RefFix.firm` and publishes it as a release (version string `build<N>-asr2-<commit>`) | `.github/workflows/ci.yml` |
 
 **Notes and risks**
 
@@ -46,6 +49,7 @@ Everything from the original Cartridge Fixer 2.00 is unchanged and still availab
 - すべてのセクタが直ったら、自動でVerifyして結果をログに記録し、30秒後に電源を切ります（A：すぐ切る、B：取り消し）。
 - ログは `SD:/luma/payloads/log/` に保存されます。
 - `.crh` や `.3ds` は他人と共有しないでください。
+- ポケモンのセーブ復旧機能「Advanced save recovery」（X/Y/ORAS/SM/USUM対応）も内蔵しています。詳しくは[こちら](#advanced-save-recovery-asr--セーブデータ高度復旧)。
 
 ## Usage
 
@@ -193,6 +197,47 @@ Why it is faster: the classic fixer can only check data against the game's own h
 - A detailed log (settings, scan speed, where the bad sectors are, a summary per pass, the result per sector) is written to `SD:/luma/payloads/log/` and updated after every pass.
 - Settings are fixed at the values the repair logs support (stuck limit 50, 2500 attempts per sector per round, autoskip on, rounds of at least 5 minutes); they no longer come from the classic fixer's `fixer.cfg`.
 - Run **Verify** afterwards. Partitions marked as different still need the classic **Fix cartridge corruption**.
+
+## Advanced save recovery (ASR) / セーブデータ高度復旧
+
+**English.** ASR extracts the Pokémon `main` save file straight from a game cartridge and stores it where the 3DS save manager
+[Checkpoint](https://github.com/FlagBrew/Checkpoint) expects it, so you can import it with Checkpoint. If the cartridge save is damaged, ASR switches to a *salvage mode* on its own
+(it tries the previous copy of the data, checks every block CRC and repairs what it can) and tells you how far the result can be trusted.
+No `boot9.bin`, ROM or PC is needed: GodMode9 already decrypts the cartridge save, ASR only parses it.
+
+How to use:
+
+1. Insert the cartridge, open `[C:] GAMECART`.
+2. Press **A** on the cartridge's `.sav` (or `-priv.bin`) file and choose **Advanced save recovery** (listed after "Open containing folder").
+3. Confirm. The cartridge is only read, never written.
+4. The result is saved as `0:/3ds/Checkpoint/saves/<game folder>/advanced save recovery/main`.
+   The game folder is the one Checkpoint uses (`0x<id> <English title>`); an existing matching folder is reused, otherwise it is created.
+   If a `main` is already there you can choose a timestamped new folder, overwrite, or cancel. When salvage mode finds the previous state of the save too,
+   it is stored next to it in `advanced save recovery (prev state)`.
+5. A text report is written to `0:/gm9/out/ASR_<titleid>_<time>.txt` (also when recovery fails). ASR can optionally save the decrypted
+   save image for diagnostics to `0:/gm9/out/ASR_<titleid>_<time>.dec.sav` (default: No).
+
+Supported games: Pokémon **X, Y, Omega Ruby, Alpha Sapphire** (Gen 6) and **Sun, Moon, Ultra Sun, Ultra Moon** (Gen 7; SPI cartridges with wear leveling).
+
+> **Status (asr2):** The core was checked on a PC against real Gen 6 data and a real Ultra Moon `main` (39/39 block CRCs).
+> **Hardware verification of this firm is still pending**, in particular on a real Gen 7 cartridge (the Gen 7 save container layout is assumed to equal Gen 6)
+> and salvage on a really corrupted cartridge. If something fails, please share the report file. Your save, `-priv.bin`, ROM and `main` are private: never post them.
+
+**日本語.** 「Advanced save recovery」は、ポケモンのカートリッジからセーブデータ本体（`main`）を直接取り出し、Checkpoint の保存フォルダに書き出す機能です。
+カートリッジのセーブが壊れている場合は自動で修復（サルベージ）モードに切り替え、前の世代のデータやブロックごとのCRCを使って復元し、どこまで確実かを表示します。
+`boot9.bin` やROM、PCは不要です。
+
+使い方:
+
+1. カートリッジを挿して `[C:] GAMECART` を開きます。
+2. カートリッジの `.sav`（または `-priv.bin`）を選んで **A** を押し、**Advanced save recovery** を選びます（「Open containing folder」の次に表示されます）。
+3. 確認して実行します。カートリッジは読み取りのみで、書き込みません。
+4. 結果は `0:/3ds/Checkpoint/saves/<ゲームのフォルダ>/advanced save recovery/main` に保存されます。すでに `main` がある場合は、新しいフォルダに保存するか、上書きするか、中止するかを選べます。
+5. レポートは `0:/gm9/out/ASR_<タイトルID>_<時刻>.txt` に保存されます（失敗した場合も出力されます）。診断用に復号済みセーブ画像を保存するか尋ねられます（既定は「いいえ」）。
+
+対応ソフト: ポケモン **X・Y・オメガルビー・アルファサファイア**、**サン・ムーン・ウルトラサン・ウルトラムーン**。
+
+**注意:** 実機での動作確認はまだです。特に第7世代（サン・ムーン・USUM）はPC上での検証のみです。うまくいかない場合はレポートファイルを共有してください。セーブデータ、`-priv.bin`、ROM、`main` は公開しないでください。
 
 ## Options
 

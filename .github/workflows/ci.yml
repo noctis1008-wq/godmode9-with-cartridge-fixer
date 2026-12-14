@@ -33,9 +33,9 @@ jobs:
           python3 -m pip install --break-system-packages cryptography git+https://github.com/TuxSH/firmtool.git
 
       - name: Build Project
-        # VERSION shows on the repair screen and in the logs: "build<N>-<commit>",
+        # VERSION shows on the repair screen and in the logs: "build<N>-asr2-<commit>" (asr2 = bundled Advanced save recovery),
         # N being the release number (reffix-N) this build is published as
-        run: make release -j$(nproc) VERSION="build${{ github.run_number }}-$(echo $GITHUB_SHA | cut -c1-7)"
+        run: make release -j$(nproc) VERSION="build${{ github.run_number }}-asr2-$(echo $GITHUB_SHA | cut -c1-7)"
 
       - name: Prepare build artifact
         working-directory: release
@@ -63,6 +63,7 @@ jobs:
           make_latest: true
           files: release/GodMode9_RefFix.firm
           body: |
-            Cartridge Fixer with "Fix with reference image" (branch reference-fix, commit ${{ github.sha }}).
+            Cartridge Fixer with "Fix with reference image" and "Advanced save recovery" (ASR asr2: Pokémon X/Y/OR/AS/Sun/Moon/Ultra Sun/Ultra Moon cartridge save -> Checkpoint main).
+            Branch reference-fix, commit ${{ github.sha }}. ASR has not been verified on real hardware yet (especially Gen 7).
             Copy GodMode9_RefFix.firm to SD:/luma/payloads/.
             Always-current download: https://github.com/${{ github.repository }}/releases/latest/download/GodMode9_RefFix.firm
