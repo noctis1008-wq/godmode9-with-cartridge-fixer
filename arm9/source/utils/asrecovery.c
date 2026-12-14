@@ -15,7 +15,9 @@
 #include "fsdrive.h"
 #include "fsutil.h"
 
-#define ASR_BUILD_TAG "GodMode9 RefFix " VERSION " + Advanced save recovery asr2 (X/Y/OR/AS + Sun/Moon/US/UM)"
+#define ASR_BUILD_TAG "GodMode9 RefFix " VERSION " + Advanced save recovery asr3 (generic mode for any 3DS cart; Pokemon X/Y/OR/AS/Sun/Moon/US/UM keep their dedicated path)"
+
+static void WriteCrlf(const char* rpath, const char* rep);
 
 // Write the text report to 0:/gm9/out (also when recovery failed, for debugging).
 // extra: cartridge-level lines collected before asr_run (sizes, cart type). No key material.
@@ -48,23 +50,8 @@ static void WriteReport(const char* rpath, const char* game, const char* tidstr,
         diag_note ? diag_note : "not saved",
         extra ? extra : "");
     if (l > 0 && l < 2048) {
-        size_t ll = strlen(res->log);
-        memcpy(rep + l, res->log, ll + 1);
-        char* out = (char*) malloc((l + ll) * 2 + 4);
-        if (out) {
-            size_t o = 0;
-            for (size_t i = 0; rep[i]; i++) {
-                if (rep[i] == '\n' && (i == 0 || rep[i-1] != '\r')) out[o++] = '\r';
-                out[o++] = rep[i];
-            }
-            out[o] = 0;
-            fvx_rmkdir(OUTPUT_PATH);
-            FileSetData(rpath, out, o, 0, true);
-            free(out);
-        } else {
-            fvx_rmkdir(OUTPUT_PATH);
-            FileSetData(rpath, rep, strlen(rep), 0, true);
-        }
+        memcpy(rep + l, res->log, strlen(res->log) + 1);
+        WriteCrlf(rpath, rep);
     }
     free(rep);
 }
@@ -210,6 +197,229 @@ static bool WriteBackup(const char* folder, const u8* data, u32 size) {
     return FileSetData(path, data, size, 0, true);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Generic mode: any 3DS (CTR) cartridge title. Everything is extracted and rated by the IVFC hash tree only.
+// ---------------------------------------------------------------------------------------------
+
+// read the whole decrypted save (GM9 decrypts on-console, wear leveling already resolved for SPI carts)
+static u8* ReadCartImage(const char* dec_path, u32* psize) {
+    u32 size = FileGetSize(dec_path);
+    if (!size || (size > 0x800000)) {
+        ShowPrompt(false, "Advanced save recovery\n \nUnexpected save size: 0x%lX", size);
+        return NULL;
+    }
+    u8* img = (u8*) malloc(size);
+    if (!img) {
+        ShowPrompt(false, "Advanced save recovery\n \nOut of memory.");
+        return NULL;
+    }
+    for (u32 pos = 0; pos < size; pos += 0x10000) {
+        u32 n = (size - pos > 0x10000) ? 0x10000 : size - pos;
+        UINT br = 0;
+        if (!ShowProgress(pos, size, "Reading cart save (read-only)")) { free(img); return NULL; }
+        if ((fvx_qread(dec_path, img + pos, pos, n, &br) != FR_OK) || (br != n)) {
+            ShowPrompt(false, "Advanced save recovery\n \nError reading the cart save at 0x%lX.\nNothing was written.", pos);
+            free(img);
+            return NULL;
+        }
+    }
+    ShowProgress(1, 1, "Reading cart save (read-only)");
+    *psize = size;
+    return img;
+}
+
+static void SaveDiagImage(const char* tidstr, const char* ts, const char* dec_path, char* note, size_t nsz) {
+    char dp[160];
+    snprintf(dp, sizeof(dp), "%s/ASR_%s_%s.dec.sav", OUTPUT_PATH, tidstr, ts);
+    u32 fl = 0;
+    bool ok = PathCopy(dp, dec_path, &fl);
+    if (note) snprintf(note, nsz, "%s %s", ok ? "saved:" : "WRITE FAILED:", dp);
+    ShowPrompt(false, "Advanced save recovery\n \n%s\n%s", ok ? "Diagnostic image saved:" : "Could not save diagnostic image:", dp);
+}
+
+// value of "key : value" in the GM9 cart info text (C:/NAME.txt)
+static void TxtField(char* out, size_t osz, const char* txt, const char* key) {
+    size_t n = 0;
+    const char* p = strstr(txt, key);
+    p = p ? strchr(p, ':') : NULL;
+    if (p) for (p++; *p == ' '; p++);
+    while (p && *p && *p != '\n' && *p != '\r' && n + 1 < osz) out[n++] = *p++;
+    out[n] = 0;
+    if (!n) strcpy(out, "?");
+}
+
+// flash facts for the prompts/report: chip type and ID as GM9 reports them, size relation, wear leveling, blank
+static int FlashInfo(char* out, size_t osz, char* brief, size_t bsz, const char* base, u32 size, int* raw_blank) {
+    char path[96], txt[768] = { 0 }, st[32], id[32];
+    snprintf(path, sizeof(path), "C:/%s.txt", base);
+    FileGetData(path, txt, sizeof(txt) - 1, 0);
+    TxtField(st, sizeof(st), txt, "Save Type");
+    TxtField(id, sizeof(id), txt, "Save chip ID");
+    snprintf(path, sizeof(path), "C:/%s.sav", base);
+    u32 raw_size = FileGetSize(path);
+    int wl = 0, blank = 0;
+    u8* raw = (raw_size >= 0x1000 && raw_size <= 0x110000) ? (u8*) malloc(raw_size) : NULL;
+    if (raw && (FileGetData(path, raw, raw_size, 0) == raw_size)) {
+        wl = asr_spi_version(raw, raw_size);
+        blank = asr_blank_kind(raw, raw_size);
+    }
+    free(raw);
+    *raw_blank = blank;
+    snprintf(brief, bsz, "Save chip: %s, ID %s, 0x%lX bytes\nWear leveling: %s%s", st, id, size, wl ? "yes" : "no", blank ? "\nSAVE CHIP IS BLANK (all 0xFF/0x00)" : "");
+    snprintf(out, osz,
+        "save chip type (GM9): %s\n"
+        "save chip ID (GM9): %s\n"
+        "save size: 0x%lX (.sav 0x%lX; %s)\n"
+        "wear leveling: %s\n"
+        "flash content: %s\n",
+        st, id, size, raw_size,
+        (raw_size == size) ? "same size: no wear leveling" : (raw_size == size + 0x2000) ? ".sav = save + 0x2000: wear leveling resolved by GM9" : "unexpected size relation",
+        wl ? (wl == 2 ? "present (V2, 1 MiB flash), resolved" : "present (V1), resolved") : "not detected",
+        blank ? "BLANK (all 0xFF or 0x00): the game never saved or the save was erased" : "contains data");
+    return wl;
+}
+
+// text report: LF -> CRLF
+static void WriteCrlf(const char* rpath, const char* rep) {
+    size_t n = strlen(rep);
+    char* out = (char*) malloc(n * 2 + 4);
+    size_t o = 0;
+    if (out) {
+        for (size_t i = 0; rep[i]; i++) {
+            if (rep[i] == '\n' && (i == 0 || rep[i-1] != '\r')) out[o++] = '\r';
+            out[o++] = rep[i];
+        }
+        out[o] = 0;
+    }
+    fvx_rmkdir(OUTPUT_PATH);
+    FileSetData(rpath, out ? out : rep, out ? o : n, 0, true);
+    free(out);
+}
+
+static void WriteGenReport(const char* rpath, const char* tidstr, const char* extra, const AsrGenResult* G,
+                           const char* folder, const char* diag_note, u32 nfail) {
+    const AsrResult* r = &G->r;
+    size_t ll = strlen(r->log), tl = G->table ? strlen(G->table) : 0;
+    char* rep = (char*) malloc(2048 + ll + tl + strlen(extra));
+    if (!rep) return;
+    int l = snprintf(rep, 2048 + strlen(extra),
+        "GodMode9 Advanced save recovery report (GENERIC mode)\nbuild: %s\ntitle ID: %s\n"
+        "mode: %s\nresult: %s\nreason: %s\nerror: %s\nsave state used: %s%s\n"
+        "files: %lu (%lu FULLY VERIFIED, %lu RECOVERED FROM PREVIOUS COPY, %lu UNVERIFIED), write failures: %lu\n"
+        "output folder: %s\ndiagnostic image: %s\n%s\n",
+        ASR_BUILD_TAG, tidstr, (r->verdict == ASR_V_FAILED) ? "-" : (r->mode == ASR_MODE_NORMAL) ? "NORMAL" : "SALVAGE (automatic)",
+        asr_verdict_str(r->verdict), r->reason, r->error[0] ? r->error : "-", G->anchor[0] ? G->anchor : "-",
+        r->disa_header_broken ? " (DISA header damaged)" : "",
+        G->n_files - G->n_dirs, G->n_full, G->n_prev, G->n_unv, nfail,
+        folder, diag_note, extra);
+    if (l > 0) {
+        memcpy(rep + l, r->log, ll);
+        if (tl) memcpy(rep + l + ll, G->table, tl);
+        rep[l + ll + tl] = 0;
+        WriteCrlf(rpath, rep);
+    }
+    free(rep);
+}
+
+static bool WriteGenFiles(const char* folder, const AsrGenResult* G, u32* nfail) {
+    char p[420];
+    if (fvx_rmkdir(folder) != FR_OK && !PathExist(folder)) return false;
+    for (u32 i = 0; i < G->n_files; i++) {
+        const AsrGenFile* f = &G->files[i];
+        if (!f->is_dir && (f->why == ASR_WHY_CHAIN)) continue; // nothing was extracted
+        snprintf(p, sizeof(p), "%s/%s", folder, f->path);
+        bool ok = f->is_dir ? ((fvx_rmkdir(p) == FR_OK) || PathExist(p)) :
+            (((fvx_rmkpath(p) == FR_OK) || PathExist(folder)) && FileSetData(p, G->data + f->off, f->size, 0, true));
+        if (!ok) (*nfail)++;
+    }
+    return true;
+}
+
+static u32 AsrGeneric(const char* base, u64 tid, const char* tidstr, const char* dec_path, const char* sav_path,
+                      const char* priv_path, const char* rom_path) {
+    u8* img = NULL;
+    AsrGenResult* G = NULL;
+    u32 ret = 1, size = 0, nfail = 0;
+    char extra[640], brief[160], nds_path[128];
+    int raw_blank = 0;
+
+    if (!tid) {
+        snprintf(nds_path, sizeof(nds_path), "C:/%s.nds", base);
+        ShowPrompt(false, "Advanced save recovery\n \n%s\nNothing was written.", PathExist(nds_path) ?
+            "DS / DSi cartridges are not covered\n(3DS cartridge saves only)." : "Could not read the title ID from the\ncart header (not a 3DS cartridge?).");
+        return 1;
+    }
+    if (!PathExist(sav_path) || !PathExist(priv_path)) {
+        ShowPrompt(false, "Advanced save recovery\n \nCart save (.sav) or private header\n(-priv.bin) not found.\nNothing was written.");
+        return 1;
+    }
+    if (!PathExist(dec_path)) {
+        ShowPrompt(false, "Advanced save recovery\n \nGodMode9 could not set up the cart\nsave crypto (no %s.dec.sav).\nNothing was written.", base);
+        return 1;
+    }
+    char ckpt[200], folder[300], ts[20];
+    bool ckpt_exists = false;
+    FindCheckpointFolder(ckpt, sizeof(ckpt), tid, rom_path, &ckpt_exists);
+    FlashInfo(extra, sizeof(extra), brief, sizeof(brief), base, FileGetSize(dec_path), &raw_blank);
+    if (!ShowPrompt(true, "Advanced save recovery (generic mode)\n \nTitle ID: %s\n%s\n \nNo special support for this title: all files\nof the save are extracted and checked with\nthe save hash tree only.\nRead the cart save (read-only) and save\nthe files to the Checkpoint folder?", tidstr, brief))
+        return 1;
+
+    img = ReadCartImage(dec_path, &size);
+    if (!img) return 1;
+    G = (AsrGenResult*) malloc(sizeof(AsrGenResult));
+    if (!G) {
+        ShowPrompt(false, "Advanced save recovery\n \nOut of memory.");
+        goto done;
+    }
+    int rc = asr_generic_run(img, size, tid, 0, G, AsrProgress);
+    free(img); img = NULL;
+    TimeStamp(ts, sizeof(ts));
+
+    if (rc < 0 || !G->n_files) {
+        char rp0[128];
+        snprintf(rp0, sizeof(rp0), "%s/ASR_%s_%s.txt", OUTPUT_PATH, tidstr, ts);
+        WriteGenReport(rp0, tidstr, extra, G, "(not written)", "not saved", 0);
+        if (ShowPrompt(true, "Advanced save recovery (generic mode)\n \nResult: FAILED\n%s%s\n \nNothing was written to Checkpoint.\nReport: %s\n \nAlso save decrypted image for diagnostics?\n(default: No = press B)",
+                raw_blank ? "The save chip is blank (never saved).\n" : "", G->r.error, rp0))
+            SaveDiagImage(tidstr, ts, dec_path, NULL, 0);
+        goto done;
+    }
+
+    snprintf(folder, sizeof(folder), "%s/%s", ckpt, ASR_BACKUP_NAME);
+    if (PathExist(folder)) {
+        const char* opts[3] = { "Save as new folder (with date/time)", "Overwrite existing", "Cancel" };
+        u32 sel = ShowSelectPrompt(3, opts, "Advanced save recovery\n \nA previous result already exists in:\n%s", ASR_BACKUP_NAME);
+        if (sel == 1) snprintf(folder, sizeof(folder), "%s/%s %s", ckpt, ASR_BACKUP_NAME, ts);
+        else if (sel != 2) {
+            ShowPrompt(false, "Advanced save recovery\n \nCancelled. Nothing was written.");
+            goto done;
+        }
+    }
+    if (!CheckWritePermissions(ckpt)) goto done;
+    if (!WriteGenFiles(folder, G, &nfail)) {
+        ShowPrompt(false, "Advanced save recovery\n \nFailed writing to\n%s", folder);
+        goto done;
+    }
+    char rpath[128], diag_note[200] = "not saved";
+    snprintf(rpath, sizeof(rpath), "%s/ASR_%s_%s.txt", OUTPUT_PATH, tidstr, ts);
+    ShowPrompt(false, "Advanced save recovery (generic mode)\n \nTitle ID: %s\nMode: %s\nResult: %s\nFiles: %lu, verified %lu, prev. copy %lu,\nUNVERIFIED %lu%s\n%s%s \nSaved: %s\nReport: %s",
+        tidstr, (G->r.mode == ASR_MODE_NORMAL) ? "NORMAL" : "SALVAGE (automatic)",
+        asr_verdict_str(G->r.verdict), G->n_files - G->n_dirs, G->n_full, G->n_prev, G->n_unv,
+        nfail ? " (write errors!)" : "",
+        G->r.used_previous_state ? "NOTE: the latest save state was broken,\nan older one was used.\n" : "",
+        (G->n_unv || G->r.verdict != ASR_V_FULL) ? "See the report: unverified files may be bad!\n" : "",
+        folder, rpath);
+    if (ShowPrompt(true, "Advanced save recovery\n \nAlso save decrypted image for diagnostics?\n \nIt would be written to\n0:/gm9/out (decrypted save data).\n \nA = Yes    B = No (default)"))
+        SaveDiagImage(tidstr, ts, dec_path, diag_note, sizeof(diag_note));
+    WriteGenReport(rpath, tidstr, extra, G, folder, diag_note, nfail);
+    ret = nfail ? 1 : 0;
+
+done:
+    free(img);
+    if (G) { asr_generic_free(G); free(G); }
+    return ret;
+}
+
 u32 AdvancedSaveRecovery(const char* path) {
     char base[64];
     char dec_path[128], priv_path[128], rom_path[128], sav_path[128];
@@ -237,10 +447,7 @@ u32 AdvancedSaveRecovery(const char* path) {
     snprintf(tidstr, sizeof(tidstr), "%016llX", tid);
 
     const char* game = asr_game_name(tid);
-    if (!game) {
-        ShowPrompt(false, "Advanced save recovery\n \nUnsupported title: %s\n \nSupported: Pokemon X, Y, Omega Ruby,\nAlpha Sapphire, Sun, Moon,\nUltra Sun, Ultra Moon.\nNothing was written.", tidstr);
-        return 1;
-    }
+    if (!game) return AsrGeneric(base, tid, tidstr, dec_path, sav_path, priv_path, rom_path);
     if (!PathExist(sav_path) || !PathExist(priv_path)) {
         ShowPrompt(false, "Advanced save recovery\n \nCart save (.sav) or private header\n(-priv.bin) not found.\nNothing was written.");
         return 1;
@@ -254,27 +461,14 @@ u32 AdvancedSaveRecovery(const char* path) {
         return 1;
 
     // read the decrypted save image from the cartridge (GM9 decrypts on-console)
-    u32 size = FileGetSize(dec_path);
-    if (!size || (size > 0x800000)) {
-        ShowPrompt(false, "Advanced save recovery\n \nUnexpected save size: 0x%lX", size);
-        return 1;
-    }
-    img = (u8*) malloc(size);
+    u32 size = 0;
+    img = ReadCartImage(dec_path, &size);
+    if (!img) goto done;
     res = (AsrResult*) malloc(sizeof(AsrResult));
-    if (!img || !res) {
+    if (!res) {
         ShowPrompt(false, "Advanced save recovery\n \nOut of memory.");
         goto done;
     }
-    for (u32 pos = 0; pos < size; pos += 0x10000) {
-        u32 n = (size - pos > 0x10000) ? 0x10000 : size - pos;
-        UINT br = 0;
-        if (!ShowProgress(pos, size, "Reading cart save (read-only)")) goto done;
-        if ((fvx_qread(dec_path, img + pos, pos, n, &br) != FR_OK) || (br != n)) {
-            ShowPrompt(false, "Advanced save recovery\n \nError reading the cart save at 0x%lX.\nNothing was written.", pos);
-            goto done;
-        }
-    }
-    ShowProgress(1, 1, "Reading cart save (read-only)");
 
     // cartridge-level diagnostics (sizes only, no key material)
     u32 raw_size = FileGetSize(sav_path);
@@ -301,13 +495,7 @@ u32 AdvancedSaveRecovery(const char* path) {
         WriteReport(rp0, game, tidstr, extra, res, "", 0, "not saved");
         int save_diag = ShowPrompt(true, "Advanced save recovery\n \nMode: %s\nResult: FAILED\n%s\n \nNothing was written to Checkpoint.\nReport: %s\n \nAlso save decrypted image for diagnostics?\n(default: No = press B)",
             (res->mode == ASR_MODE_NORMAL) ? "NORMAL" : "SALVAGE (automatic)", res->error, rp0);
-        if (save_diag) {
-            char dp[160];
-            snprintf(dp, sizeof(dp), "%s/ASR_%s_%s.dec.sav", OUTPUT_PATH, tidstr, ts0);
-            u32 fl = 0;
-            bool ok = PathCopy(dp, dec_path, &fl);
-            ShowPrompt(false, "Advanced save recovery\n \n%s\n%s", ok ? "Diagnostic image saved:" : "Could not save diagnostic image:", dp);
-        }
+        if (save_diag) SaveDiagImage(tidstr, ts0, dec_path, NULL, 0);
         goto done;
     }
 
@@ -362,12 +550,7 @@ u32 AdvancedSaveRecovery(const char* path) {
         res->prev ? "\nOther save state: " : "", res->prev ? ASR_PREV_NAME : "",
         rpath);
     if (ShowPrompt(true, "Advanced save recovery\n \nAlso save decrypted image for diagnostics?\n \nIt would be written to\n0:/gm9/out (decrypted save data).\n \nA = Yes    B = No (default)")) {
-        char dp[160];
-        snprintf(dp, sizeof(dp), "%s/ASR_%s_%s.dec.sav", OUTPUT_PATH, tidstr, ts);
-        u32 fl = 0;
-        bool ok = PathCopy(dp, dec_path, &fl);
-        snprintf(diag_note, sizeof(diag_note), "%s %s", ok ? "saved:" : "WRITE FAILED:", dp);
-        ShowPrompt(false, "Advanced save recovery\n \n%s\n%s", ok ? "Diagnostic image saved:" : "Could not save diagnostic image:", dp);
+        SaveDiagImage(tidstr, ts, dec_path, diag_note, sizeof(diag_note));
     }
     WriteReport(rpath, game, tidstr, extra, res, folder, res->prev ? (prev_ok ? 1 : -1) : 0, diag_note);
 
