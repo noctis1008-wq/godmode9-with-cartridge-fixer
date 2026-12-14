@@ -1,9 +1,25 @@
-# ASR host harness
+# ASR host harnesses
 
-`asr_host` runs `arm9/source/utils/asrcore.c` (the Advanced save recovery core) on a PC, with ASan/UBSan.
-Input is a decrypted cartridge save as produced by GodMode9 (`C:/<name>.dec.sav`); output is the extracted `main`
-and the same report the console writes.
+Everything here runs on a PC with ASan/UBSan. **Saves, `-priv.bin`, ROMs and extracted files are private and must never be committed** (the repo has none; `.gitignore` blocks `*.sav`/`*.bin`).
+
+## Pokémon path (asrcore.c, `asr_run`)
+
+`asr_host` runs the core on a decrypted cartridge save as produced by GodMode9 (`C:/<name>.dec.sav`); output is the extracted `main` and the report.
 
     make SAV=/path/to/000400000011C500_v02.dec.sav TID=000400000011C500 test
 
-Saves, `-priv.bin`, ROMs and extracted `main` files are private and must never be committed (they are not part of this repo).
+## Generic mode (asrcore.c, `asr_generic_run`) — synthetic tests, no private data
+
+- `gensynth.py` builds DISA/DIFI/IVFC/DPFS/SAVE-FS images from scratch (multi-file, nested dirs, odd sizes, empty files, many blocks, 1 or 2 partitions, previous-state copies, damage helpers).
+- `gen_host.c` is the harness (`gen_host <dec.sav> <tid> <outdir> [--force-salvage]`): prints one JSON line per entry and writes the files.
+- `test_generic.py` (736 checks): every damage pattern (current damaged / other good, both damaged, corrupt DIFI/DPFS/DISA headers, torn writes, bitmap flips), blank/unformatted/junk images, 128 KiB / 512 KiB / 1 MiB, odd and colliding names.
+  The invariant checked everywhere: a byte range is never reported verified when it differs from the true data.
+- `fuzz_generic.py` mutates synthetic (and optionally your own) images against an ASan/UBSan build; `make fuzz`.
+
+## GodMode9 glue (asrecovery.c)
+
+`glue_host.c` compiles the real `asrecovery.c` against minimal stand-ins for the GodMode9 APIs (`gm9stub/`; `C:` and `0:` are plain folders) and drives `AdvancedSaveRecovery()`
+with auto-answered prompts. `test_glue.py` checks folder naming, file/dir writing, the clash prompt, the report, blank/unformatted/DS/missing-file handling and both partitions.
+
+    make check      # generic tests + glue tests
+    make fuzz       # sanitizer fuzzing of the generic parser

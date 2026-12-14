@@ -30,8 +30,9 @@ Everything from the original Cartridge Fixer 2.00 is unchanged and still availab
 | Host unit tests for the engine and the `.crh` format | `tests/cartref/` |
 | **Advanced save recovery (ASR)**: reads the save of a Pokémon cartridge (X/Y/OR/AS/Sun/Moon/Ultra Sun/Ultra Moon) and writes the game's `main` to Checkpoint's save folder, switching to salvage mode if the save is damaged ([details](#advanced-save-recovery-asr--セーブデータ高度復旧)) | `arm9/source/utils/asrcore.c/.h` (parsing and recovery), `arm9/source/utils/asrecovery.c/.h` (GodMode9 front end), `arm9/source/godmode.c` (menu) |
 | Lua's `stderr` message macro is a no-op (stderr was always discarded on the 3DS); this keeps newlib's second printf engine out of the ARM9 code region, which ASR would otherwise overflow | `arm9/source/lua/lauxlib.h` |
-| Host test harness for the ASR core | `tests/asr/` |
-| CI ships `GodMode9_RefFix.firm` and publishes it as a release (version string `build<N>-asr2-<commit>`) | `.github/workflows/ci.yml` |
+| **ASR generic mode**: any 3DS cartridge title (no per-title support): automatic flash detection, every file of the save extracted with its folders, each file verified against the IVFC hash tree | `arm9/source/utils/asrcore.c` (generic section), `asrecovery.c` |
+| Host test harness for the ASR core and glue (synthetic images only) | `tests/asr/` |
+| CI ships `GodMode9_RefFix.firm` and publishes it as a release (version string `build<N>-asr3-<commit>`) | `.github/workflows/ci.yml` |
 
 **Notes and risks**
 
@@ -49,7 +50,7 @@ Everything from the original Cartridge Fixer 2.00 is unchanged and still availab
 - すべてのセクタが直ったら、自動でVerifyして結果をログに記録し、30秒後に電源を切ります（A：すぐ切る、B：取り消し）。
 - ログは `SD:/luma/payloads/log/` に保存されます。
 - `.crh` や `.3ds` は他人と共有しないでください。
-- ポケモンのセーブ復旧機能「Advanced save recovery」（X/Y/ORAS/SM/USUM対応）も内蔵しています。詳しくは[こちら](#advanced-save-recovery-asr--セーブデータ高度復旧)。
+- ポケモンのセーブ復旧機能「Advanced save recovery」（X/Y/ORAS/SM/USUM対応。他の3DSソフトも汎用モードで全ファイル取り出し可）も内蔵しています。詳しくは[こちら](#advanced-save-recovery-asr--セーブデータ高度復旧)。
 
 ## Usage
 
@@ -219,7 +220,28 @@ How to use:
 
 Supported games: Pokémon **X, Y, Omega Ruby, Alpha Sapphire** (Gen 6) and **Sun, Moon, Ultra Sun, Ultra Moon** (Gen 7; SPI cartridges with wear leveling).
 
-> **Status (asr2):** The core was checked on a PC against real Gen 6 data and a real Ultra Moon `main` (39/39 block CRCs).
+### Generic mode (any 3DS cartridge title)
+
+If the cartridge is **not** one of the Pokémon titles above, ASR switches to *generic mode* by itself. No per-game support is needed:
+
+1. **Flash detection (automatic).** Before anything is read, ASR shows what GodMode9 reports for the save chip (type SPI/CARD2, chip ID, size), whether SPI *wear leveling* is present
+   (resolved by GodMode9; ASR also reads the block map to name its version), and whether the flash is blank. A blank flash (all `0xFF`) or an unformatted/foreign save is reported as such and nothing is written to Checkpoint.
+2. **Extraction.** ASR parses the save container (DISA → DIFI → IVFC → DPFS → SAVE file system, both partitions if present) and extracts **every** file with its folders, e.g.
+   `0:/3ds/Checkpoint/saves/<0x<id> <English title>>/advanced save recovery/<folders>/<files>` (the second partition goes to `partB/`). The Checkpoint folder lookup, naming and the
+   "new folder / overwrite / cancel" prompt are the same as for Pokémon. Entries whose block chain is broken are listed in the report but nothing is extracted for them.
+3. **Verification (hash tree only).** ASR knows nothing about the game, so the only proof it can give is the save's own IVFC SHA-256 hash tree. Every data block of every file is checked. Each file ends up as:
+   - **FULLY VERIFIED**: every block of the file matches its hash in the latest save state.
+   - **RECOVERED FROM PREVIOUS COPY (verified)**: the latest copy of some block did not match, but the other (older) DPFS copy does. The data is hash-verified but **older**.
+   - **UNVERIFIED**: some bytes match neither copy (or the hash tree / file system metadata themselves could not be trusted). The exact byte ranges are listed in the report; the file is still written (current copy), so you can inspect it, but do not trust those bytes.
+     Verification works in 4 KiB hash blocks, so a bad block can also mark neighbouring small files that share the block.
+4. **Salvage is automatic.** If the normal check fails, ASR picks, block by block, between the current and the other DPFS copy using the hashes, and recovers from damaged DIFI/DPFS headers using the second header copy or the default layout. It never claims verification it does not have.
+5. The report `0:/gm9/out/ASR_<titleid>_<time>.txt` contains the flash facts, the save state used, the log and a per-file table (verdict, size, unverified ranges). The optional diagnostic `.dec.sav` prompt (default: No) is the same as in the Pokémon path.
+
+Not covered: **DS / DSi cartridges** (different save format; ASR says so and stops). Generic mode does not know game checksums, so a file can be "FULLY VERIFIED" yet still be
+semantically damaged by the game itself; for Pokémon titles the dedicated path additionally uses the game's CRC16 blocks and can sometimes prove more than generic mode.
+The Pokémon path and its output are unchanged by generic mode.
+
+> **Status (asr3):** The core was checked on a PC against real Gen 6 data and a real Ultra Moon `main` (39/39 block CRCs).
 > **Hardware verification of this firm is still pending**, in particular on a real Gen 7 cartridge (the Gen 7 save container layout is assumed to equal Gen 6)
 > and salvage on a really corrupted cartridge. If something fails, please share the report file. Your save, `-priv.bin`, ROM and `main` are private: never post them.
 
@@ -237,7 +259,22 @@ Supported games: Pokémon **X, Y, Omega Ruby, Alpha Sapphire** (Gen 6) and **Sun
 
 対応ソフト: ポケモン **X・Y・オメガルビー・アルファサファイア**、**サン・ムーン・ウルトラサン・ウルトラムーン**。
 
-**注意:** 実機での動作確認はまだです。特に第7世代（サン・ムーン・USUM）はPC上での検証のみです。うまくいかない場合はレポートファイルを共有してください。セーブデータ、`-priv.bin`、ROM、`main` は公開しないでください。
+### 汎用モード（Pokémon以外の3DSソフト）
+
+対応リストにない3DSカートリッジでは、**自動的に汎用モード**になります。ソフトごとの対応は不要です。
+
+1. **フラッシュの自動判定。** 読み取り前に、GodMode9が報告するセーブチップの種類（SPI/CARD2）・チップID・サイズ、SPIのウェアレベリングの有無（GodMode9が解決済み。ASRはブロックマップからバージョンも判定）、フラッシュが空白かどうかを表示します。空白（すべて `0xFF`）や未フォーマットのセーブは、その旨を表示して終了し、Checkpointには何も書きません。
+2. **取り出し。** セーブコンテナ（DISA → DIFI → IVFC → DPFS → SAVE ファイルシステム、パーティションが2つあれば両方）を解析し、**すべてのファイル**をフォルダ構造のまま `0:/3ds/Checkpoint/saves/<0x<ID> <英語タイトル>>/advanced save recovery/` 以下に書き出します（2つ目のパーティションは `partB/`）。Checkpointのフォルダ検索・命名と「新しいフォルダ／上書き／中止」の選択はポケモンの場合と同じです。ブロック連鎖が壊れているファイルはレポートに載りますが、中身は取り出されません。
+3. **検証（ハッシュツリーのみ）。** ゲームの中身は分からないため、証拠にできるのはセーブ自身のIVFC SHA-256ハッシュツリーだけです。各ファイルのすべてのデータブロックを検査し、ファイルごとに次のように判定します。
+   - **FULLY VERIFIED**: 最新世代のすべてのブロックがハッシュと一致。
+   - **RECOVERED FROM PREVIOUS COPY (verified)**: 最新のブロックは不一致だが、もう一方（古い世代）のDPFSコピーがハッシュと一致。検証済みですが**古いデータ**です。
+   - **UNVERIFIED**: どちらのコピーにも一致しないバイトがある（またはハッシュツリー／ファイルシステム情報自体が信頼できない）。該当するバイト範囲をレポートに記載します。ファイルは（現在のコピーで）書き出されますが、その範囲は信用しないでください。検証は4KiBのハッシュブロック単位なので、同じブロックを共有する小さなファイルも巻き込まれることがあります。
+4. **サルベージは自動。** 通常の検査に失敗した場合、ハッシュを使ってブロックごとに現在／もう一方のDPFSコピーを自動選択し、DIFI/DPFSヘッダが壊れていても、もう一方のヘッダ控えや既定レイアウトで復旧を試みます。検証できていないものを「検証済み」とは決して表示しません。
+5. レポート `0:/gm9/out/ASR_<タイトルID>_<時刻>.txt` には、フラッシュの情報、使用したセーブ世代、ログ、ファイルごとの表（判定・サイズ・未検証範囲）が入ります。診断用の `.dec.sav` の保存確認（既定は「いいえ」）はポケモンの場合と同じです。
+
+対象外: **DS／DSiカートリッジ**（セーブ形式が異なります。その旨を表示して終了）。汎用モードはゲームのチェックサムを知らないため、「FULLY VERIFIED」でもゲーム側で壊れている可能性は残ります。ポケモンでは専用パスがゲームのCRC16も使うため、汎用モードより多くを証明できることがあります。ポケモンの処理と出力は汎用モードの追加で変わりません。
+
+**注意:** 実機での動作確認はまだです（汎用モードも未確認）。特に第7世代（サン・ムーン・USUM）はPC上での検証のみです。うまくいかない場合はレポートファイルを共有してください。セーブデータ、`-priv.bin`、ROM、`main` は公開しないでください。
 
 ## Options
 
