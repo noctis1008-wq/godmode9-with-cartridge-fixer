@@ -33,9 +33,9 @@ jobs:
           python3 -m pip install --break-system-packages cryptography git+https://github.com/TuxSH/firmtool.git
 
       - name: Build Project
-        # VERSION shows on the repair screen and in the logs: "build<N>-asr3-<commit>" (asr3 = bundled Advanced save recovery incl. generic mode),
+        # VERSION shows on the repair screen and in the logs: "build<N>-asr4-<commit>" (asr4 = bundled Advanced save recovery incl. generic mode with newest + previous state),
         # N being the release number (reffix-N) this build is published as
-        run: make release -j$(nproc) VERSION="build${{ github.run_number }}-asr3-$(echo $GITHUB_SHA | cut -c1-7)"
+        run: make release -j$(nproc) VERSION="build${{ github.run_number }}-asr4-$(echo $GITHUB_SHA | cut -c1-7)"
 
       - name: Prepare build artifact
         working-directory: release
@@ -63,10 +63,12 @@ jobs:
           make_latest: true
           files: release/GodMode9_RefFix.firm
           body: |
-            Cartridge Fixer with "Fix with reference image" and "Advanced save recovery" (ASR asr3).
+            Cartridge Fixer with "Fix with reference image" and "Advanced save recovery" (ASR asr4).
             ASR: Pokémon X/Y/OR/AS/Sun/Moon/Ultra Sun/Ultra Moon cartridge save -> Checkpoint main (dedicated path, game CRC checks),
             and NEW generic mode: the save of ANY 3DS cartridge title is analysed automatically (flash type/size/ID, wear leveling, blank or unformatted save),
             every file of the save file system is extracted with its folders to Checkpoint, and each file is reported as FULLY VERIFIED, RECOVERED FROM PREVIOUS COPY (verified) or UNVERIFIED (with byte ranges) using the save's IVFC hash tree. DS cartridges are not covered.
+            asr4: when the newest save state has UNVERIFIED data and an older state differs, the newest state is saved to "advanced save recovery" (UNVERIFIED parts marked) and the complete older, hash-verified state to "advanced save recovery (prev state)" (same naming and conflict prompt as the Pokémon path); if both are identical only one copy is written.
+            asr4 also frees ~11 KB of ARM9 code space (replaces newlib's __assert_func, which pulled in the integer printf engine).
             Branch reference-fix, commit ${{ github.sha }}. ASR has not been verified on real hardware yet (especially Gen 7 and generic mode).
             Copy GodMode9_RefFix.firm to SD:/luma/payloads/.
             Always-current download: https://github.com/${{ github.repository }}/releases/latest/download/GodMode9_RefFix.firm

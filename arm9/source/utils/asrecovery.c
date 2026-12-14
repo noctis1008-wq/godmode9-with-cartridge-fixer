@@ -15,7 +15,7 @@
 #include "fsdrive.h"
 #include "fsutil.h"
 
-#define ASR_BUILD_TAG "GodMode9 RefFix " VERSION " + Advanced save recovery asr3 (generic mode for any 3DS cart; Pokemon X/Y/OR/AS/Sun/Moon/US/UM keep their dedicated path)"
+#define ASR_BUILD_TAG "GodMode9 RefFix " VERSION " + Advanced save recovery asr4 (generic mode for any 3DS cart incl. newest + previous state; Pokemon X/Y/OR/AS/Sun/Moon/US/UM keep their dedicated path)"
 
 static void WriteCrlf(const char* rpath, const char* rep);
 
@@ -297,7 +297,7 @@ static void WriteCrlf(const char* rpath, const char* rep) {
 }
 
 static void WriteGenReport(const char* rpath, const char* tidstr, const char* extra, const AsrGenResult* G,
-                           const char* folder, const char* diag_note, u32 nfail) {
+                           const char* folder, const char* prev_folder, const char* diag_note, u32 nfail) {
     const AsrResult* r = &G->r;
     size_t ll = strlen(r->log), tl = G->table ? strlen(G->table) : 0;
     char* rep = (char*) malloc(2048 + ll + tl + strlen(extra));
@@ -306,12 +306,13 @@ static void WriteGenReport(const char* rpath, const char* tidstr, const char* ex
         "GodMode9 Advanced save recovery report (GENERIC mode)\nbuild: %s\ntitle ID: %s\n"
         "mode: %s\nresult: %s\nreason: %s\nerror: %s\nsave state used: %s%s\n"
         "files: %lu (%lu FULLY VERIFIED, %lu RECOVERED FROM PREVIOUS COPY, %lu UNVERIFIED), write failures: %lu\n"
-        "output folder: %s\ndiagnostic image: %s\n%s\n",
+        "output folder (%s): %s\nprevious state folder (%s): %s\ndiagnostic image: %s\n%s\n",
         ASR_BUILD_TAG, tidstr, (r->verdict == ASR_V_FAILED) ? "-" : (r->mode == ASR_MODE_NORMAL) ? "NORMAL" : "SALVAGE (automatic)",
         asr_verdict_str(r->verdict), r->reason, r->error[0] ? r->error : "-", G->anchor[0] ? G->anchor : "-",
         r->disa_header_broken ? " (DISA header damaged)" : "",
         G->n_files - G->n_dirs, G->n_full, G->n_prev, G->n_unv, nfail,
-        folder, diag_note, extra);
+        G->n_alt ? "newest save state" : (r->used_previous_state ? "previous save state" : "save state"), folder,
+        "older save state, complete copy", prev_folder, diag_note, extra);
     if (l > 0) {
         memcpy(rep + l, r->log, ll);
         if (tl) memcpy(rep + l + ll, G->table, tl);
@@ -321,15 +322,15 @@ static void WriteGenReport(const char* rpath, const char* tidstr, const char* ex
     free(rep);
 }
 
-static bool WriteGenFiles(const char* folder, const AsrGenResult* G, u32* nfail) {
+static bool WriteGenFiles(const char* folder, const AsrGenFile* fl, u32 n, const u8* data, u32* nfail) {
     char p[420];
     if (fvx_rmkdir(folder) != FR_OK && !PathExist(folder)) return false;
-    for (u32 i = 0; i < G->n_files; i++) {
-        const AsrGenFile* f = &G->files[i];
+    for (u32 i = 0; i < n; i++) {
+        const AsrGenFile* f = &fl[i];
         if (!f->is_dir && (f->why == ASR_WHY_CHAIN)) continue; // nothing was extracted
         snprintf(p, sizeof(p), "%s/%s", folder, f->path);
         bool ok = f->is_dir ? ((fvx_rmkdir(p) == FR_OK) || PathExist(p)) :
-            (((fvx_rmkpath(p) == FR_OK) || PathExist(folder)) && FileSetData(p, G->data + f->off, f->size, 0, true));
+            (((fvx_rmkpath(p) == FR_OK) || PathExist(folder)) && FileSetData(p, data + f->off, f->size, 0, true));
         if (!ok) (*nfail)++;
     }
     return true;
@@ -357,7 +358,7 @@ static u32 AsrGeneric(const char* base, u64 tid, const char* tidstr, const char*
         ShowPrompt(false, "Advanced save recovery\n \nGodMode9 could not set up the cart\nsave crypto (no %s.dec.sav).\nNothing was written.", base);
         return 1;
     }
-    char ckpt[200], folder[300], ts[20];
+    char ckpt[200], folder[300], prev_folder[300], ts[20], altmsg[160] = "";
     bool ckpt_exists = false;
     FindCheckpointFolder(ckpt, sizeof(ckpt), tid, rom_path, &ckpt_exists);
     FlashInfo(extra, sizeof(extra), brief, sizeof(brief), base, FileGetSize(dec_path), &raw_blank);
@@ -378,7 +379,7 @@ static u32 AsrGeneric(const char* base, u64 tid, const char* tidstr, const char*
     if (rc < 0 || !G->n_files) {
         char rp0[128];
         snprintf(rp0, sizeof(rp0), "%s/ASR_%s_%s.txt", OUTPUT_PATH, tidstr, ts);
-        WriteGenReport(rp0, tidstr, extra, G, "(not written)", "not saved", 0);
+        WriteGenReport(rp0, tidstr, extra, G, "(not written)", "-", "not saved", 0);
         if (ShowPrompt(true, "Advanced save recovery (generic mode)\n \nResult: FAILED\n%s%s\n \nNothing was written to Checkpoint.\nReport: %s\n \nAlso save decrypted image for diagnostics?\n(default: No = press B)",
                 raw_blank ? "The save chip is blank (never saved).\n" : "", G->r.error, rp0))
             SaveDiagImage(tidstr, ts, dec_path, NULL, 0);
@@ -386,32 +387,39 @@ static u32 AsrGeneric(const char* base, u64 tid, const char* tidstr, const char*
     }
 
     snprintf(folder, sizeof(folder), "%s/%s", ckpt, ASR_BACKUP_NAME);
-    if (PathExist(folder)) {
+    snprintf(prev_folder, sizeof(prev_folder), "%s/%s", ckpt, ASR_PREV_NAME);
+    if (PathExist(folder) || (G->n_alt && PathExist(prev_folder))) {
         const char* opts[3] = { "Save as new folder (with date/time)", "Overwrite existing", "Cancel" };
         u32 sel = ShowSelectPrompt(3, opts, "Advanced save recovery\n \nA previous result already exists in:\n%s", ASR_BACKUP_NAME);
-        if (sel == 1) snprintf(folder, sizeof(folder), "%s/%s %s", ckpt, ASR_BACKUP_NAME, ts);
-        else if (sel != 2) {
+        if (sel == 1) {
+            snprintf(folder, sizeof(folder), "%s/%s %s", ckpt, ASR_BACKUP_NAME, ts);
+            snprintf(prev_folder, sizeof(prev_folder), "%s/%s %s", ckpt, ASR_PREV_NAME, ts);
+        } else if (sel != 2) {
             ShowPrompt(false, "Advanced save recovery\n \nCancelled. Nothing was written.");
             goto done;
         }
     }
     if (!CheckWritePermissions(ckpt)) goto done;
-    if (!WriteGenFiles(folder, G, &nfail)) {
+    if (!WriteGenFiles(folder, G->files, G->n_files, G->data, &nfail)) {
         ShowPrompt(false, "Advanced save recovery\n \nFailed writing to\n%s", folder);
         goto done;
     }
+    if (G->n_alt) {
+        if (!WriteGenFiles(prev_folder, G->alt_files, G->n_alt, G->alt_data, &nfail)) nfail++;
+        snprintf(altmsg, sizeof(altmsg), "Main folder = NEWEST state. Older state\n(%lu files, %s) in '(prev state)'.\n", (unsigned long) (G->n_alt - G->alt_dirs), G->alt_unv ? "some UNVERIFIED" : "hash-verified");
+    }
     char rpath[128], diag_note[200] = "not saved";
     snprintf(rpath, sizeof(rpath), "%s/ASR_%s_%s.txt", OUTPUT_PATH, tidstr, ts);
-    ShowPrompt(false, "Advanced save recovery (generic mode)\n \nTitle ID: %s\nMode: %s\nResult: %s\nFiles: %lu, verified %lu, prev. copy %lu,\nUNVERIFIED %lu%s\n%s%s \nSaved: %s\nReport: %s",
+    ShowPrompt(false, "Advanced save recovery (generic mode)\n \nTitle ID: %s\nMode: %s\nResult: %s\nFiles: %lu, verified %lu, prev. copy %lu,\nUNVERIFIED %lu%s\n%s%s%s \nSaved: %s\nReport: %s",
         tidstr, (G->r.mode == ASR_MODE_NORMAL) ? "NORMAL" : "SALVAGE (automatic)",
         asr_verdict_str(G->r.verdict), G->n_files - G->n_dirs, G->n_full, G->n_prev, G->n_unv,
         nfail ? " (write errors!)" : "",
-        G->r.used_previous_state ? "NOTE: the latest save state was broken,\nan older one was used.\n" : "",
+        G->r.used_previous_state ? "NOTE: the latest save state was broken,\nan older one was used.\n" : "", altmsg,
         (G->n_unv || G->r.verdict != ASR_V_FULL) ? "See the report: unverified files may be bad!\n" : "",
         folder, rpath);
     if (ShowPrompt(true, "Advanced save recovery\n \nAlso save decrypted image for diagnostics?\n \nIt would be written to\n0:/gm9/out (decrypted save data).\n \nA = Yes    B = No (default)"))
         SaveDiagImage(tidstr, ts, dec_path, diag_note, sizeof(diag_note));
-    WriteGenReport(rpath, tidstr, extra, G, folder, diag_note, nfail);
+    WriteGenReport(rpath, tidstr, extra, G, folder, G->n_alt ? prev_folder : "(none: no differing older state)", diag_note, nfail);
     ret = nfail ? 1 : 0;
 
 done:

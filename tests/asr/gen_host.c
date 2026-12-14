@@ -24,25 +24,30 @@ int main(int argc, char** argv) {
     snprintf(out, sizeof(out), "%s/report.txt", argv[3]);
     FILE* rf = fopen(out, "wb");
     if (rf) { fputs(G->r.log, rf); if (G->table) fputs(G->table, rf); fclose(rf); }
-    printf("{\"summary\":true,\"rc\":%d,\"mode\":\"%s\",\"verdict\":\"%s\",\"anchor\":\"%s\",\"files\":%lu,\"dirs\":%lu,\"full\":%lu,\"prev\":%lu,\"unv\":%lu,\"broken_hdr\":%d,\"error\":\"%s\"}\n",
+    printf("{\"summary\":true,\"rc\":%d,\"mode\":\"%s\",\"verdict\":\"%s\",\"anchor\":\"%s\",\"files\":%lu,\"dirs\":%lu,\"full\":%lu,\"prev\":%lu,\"unv\":%lu,\"broken_hdr\":%d,\"n_alt\":%lu,\"alt_anchor\":\"%s\",\"alt_unv\":%lu,\"alt_full\":%lu,\"alt_prev\":%lu,\"error\":\"%s\"}\n",
            rc, G->r.mode == ASR_MODE_NORMAL ? "normal" : "salvage", asr_verdict_str(G->r.verdict), G->anchor,
            (unsigned long) (G->n_files - G->n_dirs), (unsigned long) G->n_dirs, (unsigned long) G->n_full, (unsigned long) G->n_prev,
-           (unsigned long) G->n_unv, G->r.disa_header_broken, G->r.error);
-    for (uint32_t i = 0; rc == 0 && i < G->n_files; i++) {
-        AsrGenFile* e = &G->files[i];
-        char sh[65] = "";
-        if (!e->is_dir) {
-            hexs(sh, e->size ? G->data + e->off : (const uint8_t*) "", e->size);
-            if (e->why != ASR_WHY_CHAIN) {
-                snprintf(out, sizeof(out), "%s/files/%s", argv[3], e->path);
-                char tmp[1200]; snprintf(tmp, sizeof(tmp), "%s", out); mkdirs(tmp);
-                FILE* wf = fopen(out, "wb"); if (wf) { if (e->size) fwrite(G->data + e->off, 1, e->size, wf); fclose(wf); }
+           (unsigned long) G->n_unv, G->r.disa_header_broken, (unsigned long) G->n_alt, G->alt_anchor, (unsigned long) G->alt_unv, (unsigned long) G->alt_full, (unsigned long) G->alt_prev, G->r.error);
+    for (int part = 0; rc == 0 && part < 2; part++) {
+        AsrGenFile* fl = part ? G->alt_files : G->files;
+        uint8_t* dat = part ? G->alt_data : G->data;
+        uint32_t n = part ? G->n_alt : G->n_files;
+        for (uint32_t i = 0; i < n; i++) {
+            AsrGenFile* e = &fl[i];
+            char sh[65] = "";
+            if (!e->is_dir) {
+                hexs(sh, e->size ? dat + e->off : (const uint8_t*) "", e->size);
+                if (e->why != ASR_WHY_CHAIN) {
+                    snprintf(out, sizeof(out), "%s/%s/%s", argv[3], part ? "files_prev" : "files", e->path);
+                    char tmp[1200]; snprintf(tmp, sizeof(tmp), "%s", out); mkdirs(tmp);
+                    FILE* wf = fopen(out, "wb"); if (wf) { if (e->size) fwrite(dat + e->off, 1, e->size, wf); fclose(wf); }
+                }
             }
+            printf("{\"alt\":%d,\"cmp\":%d,\"path\":\"%s\",\"dir\":%d,\"verdict\":%d,\"why\":%d,\"size\":%lu,\"decl\":%lu,\"sha\":\"%s\",\"unv\":%lu,\"rng\":[",
+                   part, e->cmp, e->path, e->is_dir, e->verdict, e->why, (unsigned long) e->size, (unsigned long) e->decl_size, sh, (unsigned long) e->unv_bytes);
+            for (int k = 0; k < e->n_rng; k++) printf("%s[%lu,%lu]", k ? "," : "", (unsigned long) e->rng[k][0], (unsigned long) e->rng[k][1]);
+            printf("]}\n");
         }
-        printf("{\"path\":\"%s\",\"dir\":%d,\"verdict\":%d,\"why\":%d,\"size\":%lu,\"decl\":%lu,\"sha\":\"%s\",\"unv\":%lu,\"rng\":[",
-               e->path, e->is_dir, e->verdict, e->why, (unsigned long) e->size, (unsigned long) e->decl_size, sh, (unsigned long) e->unv_bytes);
-        for (int k = 0; k < e->n_rng; k++) printf("%s[%lu,%lu]", k ? "," : "", (unsigned long) e->rng[k][0], (unsigned long) e->rng[k][1]);
-        printf("]}\n");
     }
     asr_generic_free(G); free(G); free(img);
     return 0;

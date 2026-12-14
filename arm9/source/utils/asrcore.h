@@ -88,6 +88,9 @@ typedef enum {
     ASR_FV_UNV  = 2, // UNVERIFIED: some bytes could not be checked (see ranges / why)
 } AsrFileVerdict;
 
+// comparison with the other save state (only when both states are saved): same bytes / different bytes / not in the other state
+enum { ASR_CMP_NONE = 0, ASR_CMP_SAME = 1, ASR_CMP_DIFF = 2, ASR_CMP_ONLY = 3 };
+
 enum { ASR_WHY_NONE = 0, ASR_WHY_DATA = 1, ASR_WHY_META = 2, ASR_WHY_TREE = 3, ASR_WHY_TRUNC = 4, ASR_WHY_CHAIN = 5 };
 
 typedef struct {
@@ -95,7 +98,7 @@ typedef struct {
     uint32_t off, size;          // bytes in AsrGenResult.data (size = extracted bytes)
     uint32_t decl_size;          // size according to the file system
     uint32_t unv_bytes;          // number of unverified bytes
-    uint8_t is_dir, verdict, why, n_rng;
+    uint8_t is_dir, verdict, why, n_rng, cmp;
     uint32_t rng[6][2];          // unverified byte ranges {start, length} (the last one may be merged)
 } AsrGenFile;
 
@@ -107,6 +110,13 @@ typedef struct {
     uint32_t data_size;
     char* table;                 // per-file report table (text)
     char anchor[32];             // save state that was used
+    // second output (salvage): when the newest state is the main result and an older, differing state exists, the
+    // complete older state is kept here (written to "advanced save recovery (prev state)"); n_alt == 0 if there is none
+    AsrGenFile* alt_files;
+    uint32_t n_alt, alt_dirs, alt_full, alt_prev, alt_unv;
+    uint8_t* alt_data;
+    uint32_t alt_data_size;
+    char alt_anchor[32];
 } AsrGenResult;
 
 // returns 0 if a file system was read (files may still be UNVERIFIED), <0 otherwise (see r.error)

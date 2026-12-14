@@ -1951,33 +1951,64 @@ static void tp(AsrGenResult* G, size_t* len, size_t* cap, const char* fmt, ...) 
 }
 
 // FAT is case-insensitive: entries whose path equals an earlier one (ignoring case) get a "~N" suffix
-static void gen_dedupe(AsrGenResult* G) {
-    for (U32 i = 1; i < G->n_files; i++)
+static void gen_dedupe(AsrGenFile* f, U32 n) {
+    for (U32 i = 1; i < n; i++)
         for (U32 j = 0; j < i; j++)
-            if (!strcasecmp(G->files[i].path, G->files[j].path)) {
-                size_t l = strlen(G->files[i].path);
+            if (!strcasecmp(f[i].path, f[j].path)) {
+                size_t l = strlen(f[i].path);
                 if (l > ASR_GEN_PATH - 12) l = ASR_GEN_PATH - 12;
-                snprintf(G->files[i].path + l, 12, "~%u", (unsigned) (i & 0xFFFF));
+                snprintf(f[i].path + l, 12, "~%u", (unsigned) (i & 0xFFFF));
                 j = (U32) -1;
             }
 }
 
+// compare two file lists by path: sets cmp (SAME / DIFF / ONLY) on both; returns 1 if the states differ at all
+static int gen_compare(AsrGenFile* a, U32 na, const U8* da, AsrGenFile* b, U32 nb, const U8* db) {
+    int diff = (na != nb);
+    for (int pass = 0; pass < 2; pass++) {
+        AsrGenFile *x = pass ? b : a, *y = pass ? a : b;
+        U32 nx = pass ? nb : na, ny = pass ? na : nb;
+        const U8 *dx = pass ? db : da, *dy = pass ? da : db;
+        for (U32 i = 0; i < nx; i++) {
+            x[i].cmp = ASR_CMP_ONLY;
+            for (U32 k = 0; k < ny; k++) {
+                if (strcmp(x[i].path, y[k].path)) continue;
+                x[i].cmp = (x[i].is_dir == y[k].is_dir && x[i].size == y[k].size &&
+                            (x[i].is_dir || !x[i].size || !memcmp(dx + x[i].off, dy + y[k].off, x[i].size))) ? ASR_CMP_SAME : ASR_CMP_DIFF;
+                break;
+            }
+            diff |= (x[i].cmp != ASR_CMP_SAME);
+        }
+    }
+    return diff;
+}
+
+static void gen_tab(AsrGenResult* G, size_t* len, size_t* cap, const AsrGenFile* fl, U32 n, U32 nd, U32 nf, U32 np, U32 nu) {
+    tp(G, len, cap, "files: %lu (%lu directories): %lu FULLY VERIFIED, %lu RECOVERED FROM PREVIOUS COPY (verified), %lu UNVERIFIED\n",
+       (unsigned long) (n - nd), (unsigned long) nd, (unsigned long) nf, (unsigned long) np, (unsigned long) nu);
+    for (U32 i = 0; i < n; i++) {
+        const AsrGenFile* f = &fl[i];
+        if (i >= 400) { tp(G, len, cap, "  ... %lu more entries not listed\n", (unsigned long) (n - i)); break; }
+        if (f->is_dir) { tp(G, len, cap, "  %-12s %s/\n", "(directory)", f->path); continue; }
+        tp(G, len, cap, "  %-12s 0x%08lX  %s%s\n", f->verdict == ASR_FV_FULL ? "VERIFIED" : f->verdict == ASR_FV_PREV ? "PREV-COPY" : "UNVERIFIED",
+           (unsigned long) f->size, f->path, f->cmp == ASR_CMP_SAME ? "  [same in the other state]" : f->cmp == ASR_CMP_DIFF ? "  [DIFFERS from the other state]" : f->cmp == ASR_CMP_ONLY ? "  [only in this state]" : "");
+        if (f->decl_size != f->size) tp(G, len, cap, "      declared size 0x%lX, extracted 0x%lX\n", (unsigned long) f->decl_size, (unsigned long) f->size);
+        if (f->verdict == ASR_FV_UNV) {
+            tp(G, len, cap, "      why: %s; unverified bytes: %lu\n", asr_why_str(f->why), (unsigned long) f->unv_bytes);
+            for (int k = 0; k < f->n_rng; k++)
+                tp(G, len, cap, "      unverified range 0x%lX-0x%lX\n", (unsigned long) f->rng[k][0], (unsigned long) (f->rng[k][0] + f->rng[k][1] - 1));
+        }
+    }
+}
+
 static void gen_table(AsrGenResult* G) {
     size_t len = 0, cap = 0;
-    tp(G, &len, &cap, "files: %lu (%lu directories): %lu FULLY VERIFIED, %lu RECOVERED FROM PREVIOUS COPY (verified), %lu UNVERIFIED\n",
-       (unsigned long) (G->n_files - G->n_dirs), (unsigned long) G->n_dirs, (unsigned long) G->n_full, (unsigned long) G->n_prev, (unsigned long) G->n_unv);
-    for (U32 i = 0; i < G->n_files; i++) {
-        const AsrGenFile* f = &G->files[i];
-        if (i >= 400) { tp(G, &len, &cap, "  ... %lu more entries not listed\n", (unsigned long) (G->n_files - i)); break; }
-        if (f->is_dir) { tp(G, &len, &cap, "  %-12s %s/\n", "(directory)", f->path); continue; }
-        tp(G, &len, &cap, "  %-12s 0x%08lX  %s\n", f->verdict == ASR_FV_FULL ? "VERIFIED" : f->verdict == ASR_FV_PREV ? "PREV-COPY" : "UNVERIFIED",
-           (unsigned long) f->size, f->path);
-        if (f->decl_size != f->size) tp(G, &len, &cap, "      declared size 0x%lX, extracted 0x%lX\n", (unsigned long) f->decl_size, (unsigned long) f->size);
-        if (f->verdict == ASR_FV_UNV) {
-            tp(G, &len, &cap, "      why: %s; unverified bytes: %lu\n", asr_why_str(f->why), (unsigned long) f->unv_bytes);
-            for (int k = 0; k < f->n_rng; k++)
-                tp(G, &len, &cap, "      unverified range 0x%lX-0x%lX\n", (unsigned long) f->rng[k][0], (unsigned long) (f->rng[k][0] + f->rng[k][1] - 1));
-        }
+    if (G->n_alt) tp(G, &len, &cap, "== folder 'advanced save recovery': NEWEST save state (%s) ==\n", G->anchor);
+    else if (G->r.used_previous_state) tp(G, &len, &cap, "== folder 'advanced save recovery': PREVIOUS (older) save state (%s), the newest could not be used ==\n", G->anchor);
+    gen_tab(G, &len, &cap, G->files, G->n_files, G->n_dirs, G->n_full, G->n_prev, G->n_unv);
+    if (G->n_alt) {
+        tp(G, &len, &cap, "\n== folder 'advanced save recovery (prev state)': PREVIOUS save state (%s), complete copy ==\n", G->alt_anchor);
+        gen_tab(G, &len, &cap, G->alt_files, G->n_alt, G->alt_dirs, G->alt_full, G->alt_prev, G->alt_unv);
     }
 }
 
@@ -2002,40 +2033,65 @@ int asr_generic_run(const uint8_t* img_p, uint32_t img_size, uint64_t tid, int f
         return -1;
     }
     lg(r, "DISA: %d partition(s), %d save state(s) to analyse\n", H.pcount > 1 ? 2 : 1, na);
-    GenSet best;
-    memset(&best, 0, sizeof(best));
-    int best_a = -1;
+    GenSet res[3];
+    memset(res, 0, sizeof(res));
     U32 ivng = 0;
-    int mode_normal = 0;
+    int mode_normal = 0, ma = -1, aa = -1;
     if (!force_salvage && !strcmp(an[0].tag, "latest")) {
         prog(progress, "Reading save file system...");
-        GenSet t;
-        memset(&t, 0, sizeof(t));
-        if (gen_anchor(&t, r, img, &H, &an[0], 0, &ivng) == -2) { gs_free(&t); snprintf(r->error, sizeof(r->error), "out of memory"); return -1; }
-        if (t.a_ok && ivng == 0) { best = t; best_a = 0; mode_normal = 1; }
+        if (gen_anchor(&res[0], r, img, &H, &an[0], 0, &ivng) == -2) { gs_free(&res[0]); snprintf(r->error, sizeof(r->error), "out of memory"); return -1; }
+        if (res[0].a_ok && ivng == 0) { ma = 0; mode_normal = 1; }
         else {
-            lg(r, "normal mode not clean (%s) -> automatic salvage mode\n", t.a_ok ? "IVFC hash mismatch" : "SAVE file system unreadable");
-            gs_free(&t);
+            lg(r, "normal mode not clean (%s) -> automatic salvage mode\n", res[0].a_ok ? "IVFC hash mismatch" : "SAVE file system unreadable");
+            gs_free(&res[0]);
         }
     }
-    if (best_a < 0) {
+    if (ma < 0) {
+        // salvage: analyse every save state. main = the best "latest" state, alt = the previous state if it differs
+        int L = -1, P = -1;
         for (int a = 0; a < na; a++) {
             char msg[64];
             snprintf(msg, sizeof(msg), "Salvage: analysing state %d/%d...", a + 1, na);
             prog(progress, msg);
             lg(r, "[salvage_%s]\n", an[a].tag);
-            GenSet t;
-            memset(&t, 0, sizeof(t));
-            if (gen_anchor(&t, r, img, &H, &an[a], 1, &ivng) == -2) { gs_free(&t); gs_free(&best); snprintf(r->error, sizeof(r->error), "out of memory"); return -1; }
-            int better = t.a_ok && (best_a < 0 || t.meta_bad < best.meta_bad || (t.meta_bad == best.meta_bad &&
-                         (t.n_unv < best.n_unv || (t.n_unv == best.n_unv && t.unv_bytes < best.unv_bytes))));
-            if (better) { gs_free(&best); best = t; best_a = a; } else gs_free(&t);
+            if (gen_anchor(&res[a], r, img, &H, &an[a], 1, &ivng) == -2) {
+                for (int k = 0; k <= a; k++) gs_free(&res[k]);
+                snprintf(r->error, sizeof(r->error), "out of memory");
+                return -1;
+            }
+            if (!res[a].a_ok) continue;
+            if (!an[a].latest) P = a;
+            else if (L < 0 || res[a].meta_bad < res[L].meta_bad || (res[a].meta_bad == res[L].meta_bad &&
+                     (res[a].n_unv < res[L].n_unv || (res[a].n_unv == res[L].n_unv && res[a].unv_bytes < res[L].unv_bytes)))) L = a;
         }
+        ma = (L < 0 || (P >= 0 && !res[L].n && res[P].n)) ? P : L;
+        if (ma >= 0 && ma == L && P >= 0) aa = P;
     }
     r->mode = mode_normal ? ASR_MODE_NORMAL : ASR_MODE_SALVAGE;
-    if (best_a < 0) {
+    if (ma < 0) {
+        for (int k = 0; k < 3; k++) gs_free(&res[k]);
         snprintf(r->error, sizeof(r->error), "SAVE file system unreadable in every save state");
         return -1;
+    }
+    int best_a = ma;
+    GenSet best = res[ma], alt;
+    memset(&alt, 0, sizeof(alt));
+    if (aa >= 0) alt = res[aa];
+    for (int k = 0; k < 3; k++) if (k != ma && k != aa) gs_free(&res[k]);
+    gen_dedupe(best.f, best.n);
+    if (aa >= 0) {
+        gen_dedupe(alt.f, alt.n);
+        if (gen_compare(best.f, best.n, best.data, alt.f, alt.n, alt.data)) {
+            lg(r, "[select] newest state (%s) -> main folder, previous state (%s) differs -> saved separately\n", an[ma].tag, an[aa].tag);
+            snprintf(G->alt_anchor, sizeof(G->alt_anchor), "%s", an[aa].tag);
+            G->alt_files = alt.f; G->n_alt = alt.n; G->alt_data = alt.data; G->alt_data_size = alt.dlen;
+            G->alt_full = alt.n_full; G->alt_prev = alt.n_prev; G->alt_unv = alt.n_unv;
+            for (U32 i = 0; i < alt.n; i++) G->alt_dirs += alt.f[i].is_dir;
+        } else {
+            lg(r, "[select] previous state (%s) is identical to the newest (%s): one copy only\n", an[aa].tag, an[ma].tag);
+            for (U32 i = 0; i < best.n; i++) best.f[i].cmp = 0;
+            gs_free(&alt);
+        }
     }
     snprintf(G->anchor, sizeof(G->anchor), "%s", mode_normal ? "latest" : an[best_a].tag);
     snprintf(r->best_tag, sizeof(r->best_tag), "%s", G->anchor);
@@ -2060,13 +2116,16 @@ int asr_generic_run(const uint8_t* img_p, uint32_t img_size, uint64_t tid, int f
         r->verdict = ASR_V_FULL;
         snprintf(r->reason, sizeof(r->reason), "every data block matches the IVFC hash tree");
     }
-    gen_dedupe(G);
+    if (G->n_alt) {
+        size_t l = strlen(r->reason);
+        snprintf(r->reason + l, sizeof(r->reason) - l, "; the previous save state%s was saved separately", G->alt_unv ? "" : " (hash-verified)");
+    }
     gen_table(G);
     return 0;
 }
 
 void asr_generic_free(AsrGenResult* G) {
-    free(G->files); free(G->data); free(G->table);
-    G->files = NULL; G->data = NULL; G->table = NULL;
+    free(G->files); free(G->data); free(G->table); free(G->alt_files); free(G->alt_data);
+    G->files = NULL; G->data = NULL; G->table = NULL; G->alt_files = NULL; G->alt_data = NULL;
     free(g_scratch); g_scratch = NULL; g_scratch_size = 0;
 }

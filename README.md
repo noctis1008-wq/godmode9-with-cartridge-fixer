@@ -29,10 +29,11 @@ Everything from the original Cartridge Fixer 2.00 is unchanged and still availab
 | `CTR_GetRefreshCount()` | `arm9/source/gamecart/command_ctr.c/.h` |
 | Host unit tests for the engine and the `.crh` format | `tests/cartref/` |
 | **Advanced save recovery (ASR)**: reads the save of a Pokémon cartridge (X/Y/OR/AS/Sun/Moon/Ultra Sun/Ultra Moon) and writes the game's `main` to Checkpoint's save folder, switching to salvage mode if the save is damaged ([details](#advanced-save-recovery-asr--セーブデータ高度復旧)) | `arm9/source/utils/asrcore.c/.h` (parsing and recovery), `arm9/source/utils/asrecovery.c/.h` (GodMode9 front end), `arm9/source/godmode.c` (menu) |
+| `__assert_func` replaced by a plain `abort()` (newlib's printed to `stderr` - the null device on the 3DS - and pulled the whole integer printf engine into the ARM9 code region): frees ~10.9 KB of the 512 KB ARM9 code limit | `arm9/source/utils/assertstub.c` |
 | Lua's `stderr` message macro is a no-op (stderr was always discarded on the 3DS); this keeps newlib's second printf engine out of the ARM9 code region, which ASR would otherwise overflow | `arm9/source/lua/lauxlib.h` |
 | **ASR generic mode**: any 3DS cartridge title (no per-title support): automatic flash detection, every file of the save extracted with its folders, each file verified against the IVFC hash tree | `arm9/source/utils/asrcore.c` (generic section), `asrecovery.c` |
 | Host test harness for the ASR core and glue (synthetic images only) | `tests/asr/` |
-| CI ships `GodMode9_RefFix.firm` and publishes it as a release (version string `build<N>-asr3-<commit>`) | `.github/workflows/ci.yml` |
+| CI ships `GodMode9_RefFix.firm` and publishes it as a release (version string `build<N>-asr4-<commit>`) | `.github/workflows/ci.yml` |
 
 **Notes and risks**
 
@@ -237,11 +238,19 @@ If the cartridge is **not** one of the Pokémon titles above, ASR switches to *g
 4. **Salvage is automatic.** If the normal check fails, ASR picks, block by block, between the current and the other DPFS copy using the hashes, and recovers from damaged DIFI/DPFS headers using the second header copy or the default layout. It never claims verification it does not have.
 5. The report `0:/gm9/out/ASR_<titleid>_<time>.txt` contains the flash facts, the save state used, the log and a per-file table (verdict, size, unverified ranges). The optional diagnostic `.dec.sav` prompt (default: No) is the same as in the Pokémon path.
 
+6. **Newest state + previous state (asr4).** When salvage mode finds two save states (the container keeps the newest and the previous one), ASR now saves **both** if they differ:
+   - `advanced save recovery/` = the **newest** save state. Parts that could not be verified are marked UNVERIFIED in the report/screen (they are still written so you can inspect them).
+   - `advanced save recovery (prev state)/` = the **complete previous** save state (an older, hash-verified copy), written the same way as the Pokémon path stores its previous state.
+   - Naming and the "new folder / overwrite / cancel" prompt cover both folders (the "(prev state)" folder gets the same timestamp). If the two states are identical, only one copy is written; in normal mode (everything verified) there is no second folder.
+   - The report has one table per folder and marks every file `[same in the other state]`, `[DIFFERS from the other state]` or `[only in this state]`, so you can see per file which state it came from. The on-screen summary names both folders.
+   - If the newest state has no usable file list at all, the previous state becomes the main result.
+   - Why the newest state goes to the main folder: unlike the Pokémon path, generic mode has no game CRCs to prove the newest data bad, so it does not throw it away; the Pokémon path (which does) is unchanged.
+
 Not covered: **DS / DSi cartridges** (different save format; ASR says so and stops). Generic mode does not know game checksums, so a file can be "FULLY VERIFIED" yet still be
 semantically damaged by the game itself; for Pokémon titles the dedicated path additionally uses the game's CRC16 blocks and can sometimes prove more than generic mode.
 The Pokémon path and its output are unchanged by generic mode.
 
-> **Status (asr3):** The core was checked on a PC against real Gen 6 data and a real Ultra Moon `main` (39/39 block CRCs).
+> **Status (asr4):** The core was checked on a PC against real Gen 6 data and a real Ultra Moon `main` (39/39 block CRCs).
 > **Hardware verification of this firm is still pending**, in particular on a real Gen 7 cartridge (the Gen 7 save container layout is assumed to equal Gen 6)
 > and salvage on a really corrupted cartridge. If something fails, please share the report file. Your save, `-priv.bin`, ROM and `main` are private: never post them.
 
@@ -271,6 +280,14 @@ The Pokémon path and its output are unchanged by generic mode.
    - **UNVERIFIED**: どちらのコピーにも一致しないバイトがある（またはハッシュツリー／ファイルシステム情報自体が信頼できない）。該当するバイト範囲をレポートに記載します。ファイルは（現在のコピーで）書き出されますが、その範囲は信用しないでください。検証は4KiBのハッシュブロック単位なので、同じブロックを共有する小さなファイルも巻き込まれることがあります。
 4. **サルベージは自動。** 通常の検査に失敗した場合、ハッシュを使ってブロックごとに現在／もう一方のDPFSコピーを自動選択し、DIFI/DPFSヘッダが壊れていても、もう一方のヘッダ控えや既定レイアウトで復旧を試みます。検証できていないものを「検証済み」とは決して表示しません。
 5. レポート `0:/gm9/out/ASR_<タイトルID>_<時刻>.txt` には、フラッシュの情報、使用したセーブ世代、ログ、ファイルごとの表（判定・サイズ・未検証範囲）が入ります。診断用の `.dec.sav` の保存確認（既定は「いいえ」）はポケモンの場合と同じです。
+
+6. **最新の状態＋1つ前の状態（asr4）。** サルベージ時にセーブコンテナ内の2世代（最新と1つ前）が見つかり、内容が異なる場合は**両方**を保存します。
+   - `advanced save recovery/` = **最新**のセーブ状態。検証できなかった部分はレポートと画面で UNVERIFIED と表示されます（確認用に書き出しもされます）。
+   - `advanced save recovery (prev state)/` = **1つ前のセーブ状態の完全なコピー**（古いがハッシュ検証済み）。ポケモン専用パスが1つ前の状態を保存するのと同じ方法です。
+   - フォルダ名と「新しいフォルダ／上書き／中止」の選択は両方のフォルダに適用されます（「(prev state)」フォルダにも同じ日時が付きます）。2つの状態が同一なら1つだけ、通常モード（すべて検証済み）なら2つ目のフォルダは作られません。
+   - レポートにはフォルダごとの表があり、各ファイルに `[same in the other state]`（もう一方と同じ）／`[DIFFERS from the other state]`（異なる）／`[only in this state]`（この状態にだけある）が付くので、ファイルごとにどちらの状態かが分かります。画面の結果表示にも両方のフォルダ名が出ます。
+   - 最新状態のファイル一覧がまったく使えない場合は、1つ前の状態がメインになります。
+   - 最新の状態をメインにする理由: 汎用モードにはゲームのCRCがないため、ポケモン専用パスのように「最新データは壊れている」と断定して捨てることができません。ポケモン専用パスの動作は変わりません。
 
 対象外: **DS／DSiカートリッジ**（セーブ形式が異なります。その旨を表示して終了）。汎用モードはゲームのチェックサムを知らないため、「FULLY VERIFIED」でもゲーム側で壊れている可能性は残ります。ポケモンでは専用パスがゲームのCRC16も使うため、汎用モードより多くを証明できることがあります。ポケモンの処理と出力は汎用モードの追加で変わりません。
 

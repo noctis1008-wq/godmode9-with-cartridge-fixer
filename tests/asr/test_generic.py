@@ -9,6 +9,7 @@ HOST = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.pat
 TID = "0004000000FFE000"          # a title nobody has special code for
 FAILS = []; NPASS = 0
 FV = {0: "FULL", 1: "PREV", 2: "UNV"}
+LAST = {}   # LAST["alt"] = (entries, file bytes) of the second output (previous state) of the last run()
 
 def run(img, force=False, tid=TID):
     d = tempfile.mkdtemp(prefix="asrgen_")
@@ -18,12 +19,15 @@ def run(img, force=False, tid=TID):
     if out.returncode != 0:
         raise RuntimeError("gen_host failed rc=%d %s" % (out.returncode, out.stderr[-300:]))
     lines = [json.loads(l) for l in out.stdout.splitlines() if l.strip()]
-    summ = lines[0]; ents = {e["path"]: e for e in lines[1:]}
-    files = {}
-    base = os.path.join(d, "files")
-    for e in ents.values():
-        if not e["dir"] and e["why"] != 5:
-            files[e["path"]] = open(os.path.join(base, e["path"]), "rb").read()
+    summ = lines[0]
+    ents = {e["path"]: e for e in lines[1:] if not e["alt"]}
+    ents_alt = {e["path"]: e for e in lines[1:] if e["alt"]}
+    files = {}; files_alt = {}
+    for src, dst, sub in ((ents, files, "files"), (ents_alt, files_alt, "files_prev")):
+        for e in src.values():
+            if not e["dir"] and e["why"] != 5:
+                dst[e["path"]] = open(os.path.join(d, sub, e["path"]), "rb").read()
+    LAST["alt"] = (ents_alt, files_alt)
     rep = open(os.path.join(d, "report.txt")).read()
     shutil.rmtree(d, ignore_errors=True)
     return summ, ents, files, rep
@@ -166,10 +170,16 @@ dmg = img
 for j in blks[:3]: dmg = corrupt_block(dmg, info, 0, j, cur_copy(info, 0, j))
 s, ents, files, rep = run(dmg)
 summary_ok("current damaged, other good", s, "salvage")
-check("current damaged: nothing unverified", s["unv"] == 0, str(s))
+# dual output: the newest state is the main result (its damaged file is UNVERIFIED), the older verified state is saved as the second output
+check("current damaged: newest state is the main result", s["anchor"] != "previous" and s["unv"] >= 1 and s["n_alt"] > 0 and s["alt_anchor"] == "previous", str(s))
 invariants("current damaged", ents, files, [flat(T1), flat(T2)])
-check("current damaged: previous contents restored", files.get("big.bin") == flat(T1)["big.bin"] or files.get("big.bin") == flat(T2)["big.bin"])
+check("current damaged: big.bin UNVERIFIED in main", ents["big.bin"]["verdict"] == 2 and ents["big.bin"]["rng"], str(ents["big.bin"]))
+ea, fa = LAST["alt"]
+check("current damaged: previous state complete in 2nd output", {k: v for k, v in fa.items()} == flat(T1), str(sorted(fa)))
+check("current damaged: 2nd output verified", s["alt_unv"] == 0 and all(e["verdict"] in (0, 1) for e in ea.values() if not e["dir"]), str(s))
+invariants("current damaged alt", ea, fa, [flat(T1)])
 check("current damaged: report says verdict not FULL", s["verdict"] != "FULLY VERIFIED", s["verdict"])
+check("current damaged: report names both folders", "advanced save recovery (prev state)" in rep and "NEWEST save state" in rep and "DIFFERS from the other state" in rep, rep[:300])
 
 # b) one unchanged-file block damaged in the current copy only (other copy identical)
 unch = [j for j in file_blocks(meta, info, "dir1/a.txt") if j not in info["parts"][0]["diff"]]
@@ -207,7 +217,8 @@ jh = o3 // info["parts"][0]["bs3"]
 dmg = corrupt_block(img, info, 0, jh, cur_copy(info, 0, jh))
 s, ents, files, rep = run(dmg)
 summary_ok("hash tree damaged (current)", s, "salvage")
-check("hash tree damaged: nothing unverified", s["unv"] == 0, str(s)); invariants("hash tree damaged", ents, files, [flat(T1), flat(T2)])
+# the newest state cannot be vouched for (its hash tree block is bad): everything UNVERIFIED in the main folder, the verified older state is the second output
+check("hash tree damaged: newest unverifiable, older state saved verified", s["unv"] == s["files"] and s["n_alt"] > 0 and s["alt_unv"] == 0 and LAST["alt"][1] == flat(T1), str(s)); invariants("hash tree damaged", ents, files, [flat(T1), flat(T2)])
 
 # f) torn write, harmless: the NOT selected copy holds half-written garbage -> normal mode stays clean
 dmg = img
@@ -237,7 +248,7 @@ check("DISA header wiped: files extracted", s["files"] == len(flat(T2)), str(s))
 # b) DIFI magic of the active (secondary) table destroyed -> other table
 dmg = bytearray(img); dmg[info["sec_off"]:info["sec_off"] + 4] = b"XXXX"
 s, ents, files, rep = run(bytes(dmg))
-summary_ok("active DIFI destroyed", s, "salvage"); check("active DIFI destroyed: older state, all verified, flagged", s["unv"] == 0 and s["prev"] == s["files"] and s["verdict"] != "FULLY VERIFIED", str(s))
+summary_ok("active DIFI destroyed", s, "salvage"); check("active DIFI destroyed: newest state unverifiable (main), older state verified (second output)", s["unv"] == s["files"] and s["n_alt"] > 0 and s["alt_unv"] == 0 and LAST["alt"][1] == flat(T1) and s["verdict"] != "FULLY VERIFIED", str(s))
 invariants("active DIFI destroyed", ents, files, [flat(T1), flat(T2)])
 # c) both DIFI destroyed, DISA header intact -> default layout retry
 dmg = bytearray(img)
@@ -277,6 +288,59 @@ img, info = build_image([part]); s, ents, files, rep = run(img)
 low = [p.lower() for p in ents]
 check("case-colliding names made unique", s["rc"] == 0 and len(set(low)) == len(low) and len(ents) == 6, str(list(ents)))
 check("case-colliding contents kept", sorted(len(v) for v in files.values()) == [5, 6, 10, 300, 400], str(sorted(len(v) for v in files.values())))
+
+# ----------------------------------------------------------------------------- 8. dual output (newest state + previous state)
+def cmp_expect(mine, other, mdirs, odirs):
+    out = {}
+    for p, v in mine.items(): out[p] = 1 if p in other and other[p] == v else (2 if p in other else 3)
+    for d in mdirs: out[d] = 1 if d in odirs else 3
+    return out
+img, info, meta = two_states()
+blks = [j for j in file_blocks(meta, info, "big.bin") if j in info["parts"][0]["diff"]]
+dmg = img
+for j in blks[:3]: dmg = corrupt_block(dmg, info, 0, j, cur_copy(info, 0, j))
+s, ents, files, rep = run(dmg); ea, fa = LAST["alt"]
+exp = cmp_expect(files, fa, dirs_of(T2), dirs_of(T1))
+check("dual: cmp flags of main files", all(ents[p]["cmp"] == c for p, c in exp.items() if p in ents), str([(p, ents[p]["cmp"], c) for p, c in exp.items() if p in ents and ents[p]["cmp"] != c]))
+exp = cmp_expect(fa, files, dirs_of(T1), dirs_of(T2))
+check("dual: cmp flags of alt files", all(ea[p]["cmp"] == c for p, c in exp.items() if p in ea), str([(p, ea[p]["cmp"], c) for p, c in exp.items() if p in ea and ea[p]["cmp"] != c]))
+check("dual: files with a verified verdict in main are the newest state", all(files[p] == v for p, v in flat(T2).items() if p in ents and ents[p]["verdict"] != 2))
+check("dual: main DIFFERS marks are real", all((ents[p]["cmp"] == 2) == (p in fa and fa[p] != files[p]) for p in files if p in fa))
+check("dual: unchanged verified files are marked same", all(ents[p]["cmp"] == 1 for p in ("dir1/a.txt",) if p in ents and ents[p]["verdict"] != 2 and flat(T1).get(p) == flat(T2).get(p)))
+check("dual: main summary counts", s["full"] + s["prev"] + s["unv"] == s["files"], str(s))
+# same in forced salvage
+s2, ents2, files2, rep2 = run(dmg, force=True)
+check("dual: forced salvage same result", s2["n_alt"] == s["n_alt"] and files2 == files and LAST["alt"][1] == fa, str(s2))
+
+# identical states -> one copy only (table hash flipped forces salvage, both states hold the same data)
+part1, _ = mk(T1); img1, info1 = build_image([part1]); b = bytearray(img1); b[0x100 + 0x6C] ^= 0xFF
+s, ents, files, rep = run(bytes(b))
+check("identical states: only one output", s["rc"] == 0 and s["n_alt"] == 0 and not LAST["alt"][0], str(s))
+check("identical states: single output has no cmp marks", all(e["cmp"] == 0 for e in ents.values()))
+# normal mode (everything fine): never a second output
+s, ents, files, rep = run(img); check("normal mode: no second output", s["mode"] == "normal" and s["n_alt"] == 0 and not LAST["alt"][0])
+
+# the second output must be the verified older state even when the newest state lost a whole file's blocks in both copies
+jj = file_blocks(meta, info, "dir1/sub/deep.bin")[0]
+dmg2 = corrupt_block(corrupt_block(img, info, 0, jj, 0, 3), info, 0, jj, 1, 4)
+s, ents, files, rep = run(dmg2); ea, fa = LAST["alt"]
+invariants("dual both damaged", ents, files, [flat(T1), flat(T2)]); invariants("dual both damaged alt", ea, fa, [flat(T1), flat(T2)])
+check("dual both damaged: deep.bin UNVERIFIED in main", ents["dir1/sub/deep.bin"]["verdict"] == 2, str(ents["dir1/sub/deep.bin"]))
+# a block that is the same in both states and damaged in both copies is unverifiable in both outputs
+if s["n_alt"]:
+    check("dual both damaged: alt does not claim verified wrong bytes", all(fa[p] in (flat(T1).get(p), flat(T2).get(p)) for p, e in ea.items() if not e["dir"] and e["verdict"] in (0, 1) and p in fa), "")
+
+# both partitions: the second output carries both partitions of the older state
+TB1 = {"saveB.dat": rnd(0x900, 55), "x": {"y.bin": rnd(77, 56)}}
+TB2 = {"saveB.dat": rnd(0x900, 57), "x": {"y.bin": rnd(77, 56)}}
+pa, metaA = mk(T2, l4=0x3C000, prev=T1)
+pb, metaB = mk(TB2, l4=0x20000, prev=TB1)
+imgb, infob = build_image([pa, pb], size=0x100000)
+dmgb = imgb
+for j in [j for j in file_blocks(metaA, infob, "big.bin", 0) if j in infob["parts"][0]["diff"]][:2]: dmgb = corrupt_block(dmgb, infob, 0, j, cur_copy(infob, 0, j))
+s, ents, files, rep = run(dmgb); ea, fa = LAST["alt"]
+check("dual 2 partitions: both partitions in both outputs", s["n_alt"] > 0 and any(p.startswith("partB/") for p in ents) and any(p.startswith("partB/") for p in ea), str(s))
+check("dual 2 partitions: partB older state in alt", fa.get("partB/saveB.dat") == TB1["saveB.dat"] and files.get("partB/saveB.dat") == TB2["saveB.dat"])
 
 print("generic tests: %d checks passed, %d failed" % (NPASS, len(FAILS)))
 for f in FAILS: print("  FAIL", f)

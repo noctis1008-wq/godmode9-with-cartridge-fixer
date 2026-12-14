@@ -121,5 +121,48 @@ got = tree_files(glob.glob(f"{sd}/{CK}/0x0FFE0 *")[0] + "/advanced save recovery
 check("both partitions written", all(("partB/" + k) in got and got["partB/" + k] == v for k, v in flat(TB).items()) and all(k in got for k in want), str(sorted(got))[:300])
 shutil.rmtree(t)
 
+# 7. dual output: newest state (UNVERIFIED parts) in the main folder, verified older state in "(prev state)"
+T1_, T2_ = std_tree(1), std_tree(1); T2_["main"] = rnd(0x4000, 99); T2_["big.bin"] = rnd(0x20000, 98); T2_["dir2"]["new.bin"] = rnd(333, 97)
+l4n, _, meta2 = build_save_fs(T2_, total=0x7E000)
+imgd, infod = build_image([Part(l4n, build_save_fs(T1_, total=0x7E000)[0])])
+def blocks_of(path):
+    fi = meta2["fidx"][path]; out = set()
+    for b in meta2["alloc"].get(("f", fi), []):
+        out.update(l4_dpfs_blocks(infod, 0, meta2["data_off"] + b * meta2["data_bs"], meta2["data_bs"]))
+    return sorted(out)
+dm = bytearray(imgd)
+for j in [j for j in blocks_of("big.bin") if j in infod["parts"][0]["diff"]][:3]:
+    o_ = l3_phys(infod, 0, j, 1)      # the current copy of a block that changed since the previous state
+    for k in range(0, 0x1000, 11): dm[o_ + k] ^= 0x33
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
+cart(c, bytes(dm)); o = run(c, sd)
+base = glob.glob(f"{sd}/{CK}/0x0FFE0 *")[0]
+newest = tree_files(base + "/advanced save recovery"); older = tree_files(base + "/advanced save recovery (prev state)")
+check("dual: both folders written", len(newest) > 0 and len(older) > 0, str(sorted(os.listdir(base))))
+check("dual: older folder is the complete older state", older == flat(T1_), "%d vs %d files" % (len(older), len(flat(T1_))))
+check("dual: main folder lists the newest-state files", set(newest) == set(flat(T2_)), str(sorted(set(newest) ^ set(flat(T2_)))))
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_{TID}_*.txt")[0], "rb").read().decode()
+check("dual: report names both folders and states", "previous state folder (older save state, complete copy):" in rep and "advanced save recovery (prev state)" in rep and "NEWEST save state" in rep and "PREVIOUS save state" in rep and "DIFFERS from the other state" in rep, rep[:900])
+check("dual: prompt names both folders", "Main folder = NEWEST state" in o and "(prev state)" in o and "UNVERIFIED" in o, o[-700:])
+# conflict handling covers both folders: new folder gets a timestamp on both
+o = run(c, sd, sel=1)
+fl = sorted(os.listdir(base))
+check("dual: new folder pair with timestamp", len(fl) == 4 and "advanced save recovery 20261214_123456" in fl and "advanced save recovery (prev state) 20261214_123456" in fl, str(fl))
+o = run(c, sd, sel=2); check("dual: overwrite keeps the 4 folders", len(os.listdir(base)) == 4)
+o = run(c, sd, sel=3); check("dual: cancel", "Cancelled" in o and len(os.listdir(base)) == 4)
+shutil.rmtree(t)
+# only the older folder exists already -> still a clash
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd + f"/{CK}/0x0FFE0 Host Test Game/advanced save recovery (prev state)")
+cart(c, bytes(dm)); o = run(c, sd, sel=1)
+check("dual: older folder alone triggers the clash prompt", "already exists" in o and len(os.listdir(sd + f"/{CK}/0x0FFE0 Host Test Game")) == 3)
+shutil.rmtree(t)
+# identical states: a single folder, no (prev state) folder
+img1, _ = build_image([mk(T)]); b1 = bytearray(img1); b1[0x100 + 0x6C] ^= 0xFF
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
+cart(c, bytes(b1)); o = run(c, sd)
+base = glob.glob(f"{sd}/{CK}/0x0FFE0 *")[0]
+check("identical states: only one folder", os.listdir(base) == ["advanced save recovery"] and tree_files(base + "/advanced save recovery") == flat(T), str(os.listdir(base)))
+shutil.rmtree(t)
+
 print("glue tests: %d checks passed, %d failed" % (NPASS, len(FAILS)))
 sys.exit(1 if FAILS else 0)
