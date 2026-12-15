@@ -15,7 +15,7 @@
 #include "fsdrive.h"
 #include "fsutil.h"
 
-#define ASR_BUILD_TAG "GodMode9 RefFix " VERSION " + Advanced save recovery asr5 (generic mode for any 3DS cart or digital SD title save incl. newest + previous state; Pokemon X/Y/OR/AS/Sun/Moon/US/UM keep their dedicated path)"
+#define ASR_BUILD_TAG "GodMode9 RefFix " VERSION " + Advanced save recovery asr6 (generic mode for any 3DS cart or digital SD title save incl. newest + previous state; Pokemon X/Y/OR/AS/Sun/Moon/US/UM keep their dedicated path; raw survey + partial main for NER Pokemon Recovery on failure)"
 
 static void WriteCrlf(const char* rpath, const char* rep);
 
@@ -264,6 +264,73 @@ static void SaveDiagImage(const char* tidstr, const char* ts, const char* dec_pa
     bool ok = PathCopy(dp, dec_path, &fl);
     if (note) snprintf(note, nsz, "%s %s", ok ? "saved:" : "WRITE FAILED:", dp);
     ShowPrompt(false, "Advanced save recovery\n \n%s\n%s", ok ? "Diagnostic image saved:" : "Could not save diagnostic image:", dp);
+}
+
+// asr6: when no verified main could be built (Pokemon path). Looks at the raw cart read (is the save area really
+// ciphertext?) and rebuilds a best-effort, UNVERIFIED main for NER Pokemon Recovery / PKHeX. Never writes to Checkpoint
+// (Checkpoint would restore it to the game): the files go to 0:/gm9/out/ASR_<tid>_<ts> for NER/.
+// Appends its findings to the report (r->log). summary gets 2-4 short lines for the prompt.
+static void SalvageForNer(const u8* img, u32 size, u64 tid, const char* tidstr, const char* ts, const char* sav_path,
+                          AsrResult* r, char* summary, size_t ssz) {
+    AsrRawSurvey sv;
+    u8* bad = NULL;
+    int have_sv = 0;
+    summary[0] = 0;
+    u32 raw_size = sav_path[0] ? FileGetSize(sav_path) : 0;
+    if (raw_size >= ASR_RAW_PAGE && raw_size <= 0x110000) {
+        u8* raw = (u8*) malloc(raw_size);
+        if (raw && FileGetData(sav_path, raw, raw_size, 0) == raw_size && asr_raw_survey(raw, raw_size, &sv) == 0) {
+            have_sv = 1;
+            // CARD2: the decrypted image has the same offsets as the raw read, so a page that is not ciphertext is unreadable
+            if (raw_size == size && (bad = (u8*) malloc(sv.pages))) for (u32 i = 0; i < sv.pages; i++) bad[i] = (sv.cls[i] != ASR_PG_CIPHER);
+        }
+        free(raw);
+    }
+    size_t ll = strlen(r->log);
+    if (have_sv) {
+        u32 nc = sv.pages - sv.n[ASR_PG_CIPHER];
+        snprintf(r->log + ll, sizeof(r->log) - ll, "\n--- asr6 raw survey ---\n%s%s", sv.text,
+            !bad ? "  (not a CARD2 1:1 image: shown for information only; SPI saves keep their block map in plain text)\n" :
+            nc ? "  => the pages that are not ciphertext did not come back from the cart as save data:\n     decryption and parsing cannot succeed there, whatever the keys (a medium problem, not a software one)\n" : "");
+        if (bad && nc) snprintf(summary, ssz, "Raw check: %lu%% of the save area\nis not save data (cart did not\nreturn it). Not a software error.\n", (unsigned long) (nc * 100u / sv.pages));
+        asr_raw_free(&sv);
+    }
+    AsrSalvage sl;
+    ShowString("Advanced save recovery\n \nLooking for usable parts\nfor NER Pokemon Recovery...");
+    asr_salvage(img, size, tid, bad, &sl);
+    ll = strlen(r->log);
+    snprintf(r->log + ll, sizeof(r->log) - ll, "\n--- asr6 salvage for NER Pokemon Recovery ---\n%s", sl.text);
+    char dir[160], path[200];
+    snprintf(dir, sizeof(dir), "%s/ASR_%s_%s for NER", OUTPUT_PATH, tidstr, ts);
+    const u8* out = sl.main;
+    u32 osz = sl.main_size;
+    u8* zimg = NULL;
+    const char* name = "main";
+    if (!out && sl.pkm_image) {
+        // no copy of the main: the readable image (unreadable pages zeroed) still lets the tool find the Pokemon
+        zimg = (u8*) malloc(size);
+        if (zimg) {
+            memcpy(zimg, img, size);
+            if (bad) for (u32 i = 0; i < size / ASR_RAW_PAGE; i++) if (bad[i]) memset(zimg + i * ASR_RAW_PAGE, 0, ASR_RAW_PAGE);
+            out = zimg; osz = size; name = "salvage_image.bin";
+        }
+    }
+    int written = 0;
+    if (out && (fvx_rmkdir(dir) == FR_OK || PathExist(dir))) {
+        snprintf(path, sizeof(path), "%s/%s", dir, name);
+        written = FileSetData(path, out, osz, 0, true);
+    }
+    ll = strlen(r->log);
+    snprintf(r->log + ll, sizeof(r->log) - ll, "salvage output: %s%s%s\n", out ? (written ? "written " : "WRITE FAILED ") : "nothing usable", out ? dir : "", out ? (sl.main ? "/main" : "/salvage_image.bin") : "");
+    size_t sl0 = strlen(summary);
+    if (out && written)
+        snprintf(summary + sl0, ssz - sl0, "Partial data for NER Pokemon\nRecovery (%s, %lu Pokemon\nwith valid checksum):\n%s/%s\n",
+            sl.main ? "rebuilt main" : "no main found", (unsigned long) (sl.main ? sl.pkm_main : sl.pkm_image), dir, name);
+    else
+        snprintf(summary + sl0, ssz - sl0, "No usable parts found for\nNER Pokemon Recovery.\n");
+    free(zimg);
+    asr_salvage_free(&sl);
+    free(bad);
 }
 
 // value of "key : value" in the GM9 cart info text (C:/NAME.txt)
@@ -554,19 +621,22 @@ u32 AdvancedSaveRecovery(const char* path) {
             base, base, raw_size, base, size, size, base, priv_size, PathExist(priv_path) ? "yes" : "no", ctype);
     }
     asr_run(img, size, tid, 0, res, AsrProgress);
-    free(img); img = NULL;
 
     int failed = (!res->main || res->verdict == ASR_V_FAILED);
     if (failed) {
-        char ts0[20], rp0[128];
+        char ts0[20], rp0[128], salv[320];
         TimeStamp(ts0, sizeof(ts0));
+        SalvageForNer(img, size, tid, tidstr, ts0, sd_drv ? "" : sav_path, res, salv, sizeof(salv));   // asr6
+        free(img); img = NULL;
         snprintf(rp0, sizeof(rp0), "%s/ASR_%s_%s.txt", OUTPUT_PATH, tidstr, ts0);
         WriteReport(rp0, game, tidstr, extra, res, "", 0, "not saved");
-        int save_diag = ShowPrompt(true, "Advanced save recovery\n \nMode: %s\nResult: FAILED\n%s\n \nNothing was written to Checkpoint.\nReport: %s\n \nAlso save decrypted image for diagnostics?\n(default: No = press B)",
-            (res->mode == ASR_MODE_NORMAL) ? "NORMAL" : "SALVAGE (automatic)", res->error, rp0);
+        int save_diag = ShowPrompt(true, "Advanced save recovery\n \nMode: %s\nResult: FAILED\n%s\n \n%sNothing was written to Checkpoint.\nReport: %s\n \nAlso save decrypted image for diagnostics?\n(default: No = press B)",
+            (res->mode == ASR_MODE_NORMAL) ? "NORMAL" : "SALVAGE (automatic)", res->error, salv, rp0);
         if (save_diag) SaveDiagImage(tidstr, ts0, dec_path, NULL, 0);
         goto done;
     }
+
+    free(img); img = NULL;
 
     // destination folder
     char ckpt[200], folder[300], prev_folder[300], ts[20];

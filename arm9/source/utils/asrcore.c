@@ -2136,3 +2136,244 @@ void asr_generic_free(AsrGenResult* G) {
     G->files = NULL; G->data = NULL; G->table = NULL; G->alt_files = NULL; G->alt_data = NULL;
     free(g_scratch); g_scratch = NULL; g_scratch_size = 0;
 }
+
+// ---------------------------------------------------------------------------
+// Raw survey + salvage for NER Pokemon Recovery (asr6)
+// ---------------------------------------------------------------------------
+static U32 page_hash(const U8* p, U32 n) { U32 h = 2166136261u; for (U32 i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u; return h; }
+
+int asr_raw_survey(const uint8_t* raw, uint32_t size, AsrRawSurvey* s) {
+    memset(s, 0, sizeof(*s));
+    U32 np = size / ASR_RAW_PAGE;
+    if (!np) return -1;
+    s->pages = np;
+    s->cls = (U8*) malloc(np);
+    U32* hs = (U32*) malloc(np * sizeof(U32));
+    if (!s->cls || !hs) { free(hs); free(s->cls); s->cls = NULL; return -1; }
+    for (U32 i = 0; i < np; i++) {
+        const U8* p = raw + (U64) i * ASR_RAW_PAGE;
+        U32 seen[8] = { 0 }, distinct = 0;
+        int ff = 1, zz = 1;
+        for (U32 k = 0; k < ASR_RAW_PAGE; k++) {
+            U8 b = p[k];
+            if (!(seen[b >> 5] & (1u << (b & 31)))) { seen[b >> 5] |= 1u << (b & 31); distinct++; }
+            ff &= (b == 0xFF); zz &= (b == 0x00);
+        }
+        hs[i] = 0;
+        // 2 KiB of ciphertext has ~255.6 distinct byte values on average; plain save data has far fewer
+        if (ff) s->cls[i] = ASR_PG_FF;
+        else if (zz) s->cls[i] = ASR_PG_ZERO;
+        else if (distinct >= 200) s->cls[i] = ASR_PG_CIPHER;
+        else { s->cls[i] = ASR_PG_LOW; hs[i] = page_hash(p, ASR_RAW_PAGE) | 1; }
+    }
+    // the most frequent low-entropy page (a fixed response of the cart for whole NAND pages)
+    U32 best = 0, best_n = 0;
+    for (U32 i = 0; i < np; i++) {
+        if (!hs[i]) continue;
+        U32 c = 0;
+        for (U32 j = 0; j < np; j++)
+            if (hs[j] == hs[i] && !memcmp(raw + (U64) j * ASR_RAW_PAGE, raw + (U64) i * ASR_RAW_PAGE, ASR_RAW_PAGE)) c++;
+        if (c > best_n) { best_n = c; best = i; }
+        if (best_n * 2 > np) break;
+    }
+    if (best_n >= 4) {
+        s->pattern_pages = best_n;
+        memcpy(s->pattern_head, raw + (U64) best * ASR_RAW_PAGE, 8);
+        for (U32 j = 0; j < np; j++)
+            if (hs[j] == hs[best] && !memcmp(raw + (U64) j * ASR_RAW_PAGE, raw + (U64) best * ASR_RAW_PAGE, ASR_RAW_PAGE)) s->cls[j] = ASR_PG_PATTERN;
+    }
+    free(hs);
+    for (U32 i = 0; i < np; i++) s->n[s->cls[i]]++;
+
+    static const char* nm[5] = { "ciphertext (looks like save data)", "fixed pattern", "all 0xFF", "all 0x00", "other non-ciphertext" };
+    char* w = s->text;
+    size_t left = sizeof(s->text);
+    int l = snprintf(w, left, "raw survey (encrypted save as read from the cart, 0x%X-byte pages): %lu pages, ciphertext %lu (%lu%%), not ciphertext %lu (%lu%%)\n",
+        ASR_RAW_PAGE, (unsigned long) np, (unsigned long) s->n[0], (unsigned long) (s->n[0] * 100u / np),
+        (unsigned long) (np - s->n[0]), (unsigned long) ((np - s->n[0]) * 100u / np));
+    if (l > 0 && (size_t) l < left) { w += l; left -= l; }
+    if (s->pattern_pages) {
+        l = snprintf(w, left, "  fixed pattern page x%lu, starts %02X %02X %02X %02X %02X %02X %02X %02X\n", (unsigned long) s->pattern_pages,
+            s->pattern_head[0], s->pattern_head[1], s->pattern_head[2], s->pattern_head[3],
+            s->pattern_head[4], s->pattern_head[5], s->pattern_head[6], s->pattern_head[7]);
+        if (l > 0 && (size_t) l < left) { w += l; left -= l; }
+    }
+    for (U32 i = 0; i < np && left > 80; ) {
+        U32 j = i;
+        while (j < np && s->cls[j] == s->cls[i]) j++;
+        l = snprintf(w, left, "  0x%06lX-0x%06lX %s\n", (unsigned long) (i * ASR_RAW_PAGE), (unsigned long) (j * ASR_RAW_PAGE - 1), nm[s->cls[i]]);
+        if (l > 0 && (size_t) l < left) { w += l; left -= l; }
+        i = j;
+    }
+    return 0;
+}
+
+void asr_raw_free(AsrRawSurvey* s) { free(s->cls); s->cls = NULL; }
+
+// PK6/PK7: 232-byte box entry, bytes 0x08..0xE7 encrypted with the LCRNG seeded by the encryption constant (0x00),
+// checksum (0x06) = sum of the decrypted u16 words; the four 56-byte blocks are shuffled by ((EC >> 13) & 31) % 24.
+static const U8 pkm_blockpos[24][4] = {
+    {0,1,2,3},{0,1,3,2},{0,2,1,3},{0,3,1,2},{0,2,3,1},{0,3,2,1},{1,0,2,3},{1,0,3,2},{2,0,1,3},{3,0,1,2},{2,0,3,1},{3,0,2,1},
+    {1,2,0,3},{1,3,0,2},{2,1,0,3},{3,1,0,2},{2,3,0,1},{3,2,0,1},{1,2,3,0},{1,3,2,0},{2,1,3,0},{3,1,2,0},{2,3,1,0},{3,2,1,0} };
+
+int asr_pkm_valid(const uint8_t* p, uint32_t max_species) {
+    if (p[4] || p[5]) return 0; // unused, always 0 in a real entry
+    U32 ec = (U32) p[0] | ((U32) p[1] << 8) | ((U32) p[2] << 16) | ((U32) p[3] << 24);
+    uint16_t ck = (uint16_t) (p[6] | (p[7] << 8));
+    U32 seed = ec;
+    uint16_t sum = 0, d[112];
+    U32 nonzero = 0;
+    for (U32 i = 0; i < 112; i++) {
+        seed = seed * 0x41C64E6Du + 0x6073u;
+        d[i] = (uint16_t) ((p[8 + 2*i] | (p[9 + 2*i] << 8)) ^ (seed >> 16));
+        sum = (uint16_t) (sum + d[i]);
+        nonzero |= d[i];
+    }
+    if (!nonzero || sum != ck) return 0;
+    // species is the first word of block A; block A sits at position pkm_blockpos[sv][0] of the shuffled data
+    U32 sv = ((ec >> 13) & 31) % 24;
+    U32 species = d[pkm_blockpos[sv][0] * 28];
+    return species >= 1 && species <= max_species;
+}
+
+static U32 pkm_max_species(U32 main_len) { return is_gen7_len(main_len) ? 807 : 721; }
+
+// distinct valid entries in [p, p+n), skipping unreadable pages (bad, relative to base offset `at` of the image)
+static U32 pkm_count(const U8* p, U32 n, U32 max_species, const U8* bad, U32 at, U32 bad_pages) {
+    U32 found = 0, cap = 1024;
+    U32* seen = (U32*) malloc(cap * sizeof(U32)); // offsets of accepted entries, for the duplicate check
+    if (!seen) return 0;
+    for (U32 o = 0; o + 232 <= n; o += 4) {
+        if (bad) {
+            U32 a = (at + o) / ASR_RAW_PAGE, b = (at + o + 231) / ASR_RAW_PAGE;
+            if ((a < bad_pages && bad[a]) || (b < bad_pages && bad[b])) continue;
+        }
+        if (!asr_pkm_valid(p + o, max_species)) continue;
+        int dup = 0;
+        for (U32 k = 0; k < found && !dup; k++) dup = !memcmp(p + seen[k], p + o, 232);
+        if (dup) continue;
+        if (found == cap) break;
+        seen[found++] = o;
+    }
+    free(seen);
+    return found;
+}
+
+static int page_bad(const U8* bad, U32 bad_pages, U32 off) { U32 pg = off / ASR_RAW_PAGE; return bad && pg < bad_pages && bad[pg]; }
+
+int asr_salvage(const uint8_t* img, uint32_t size, uint64_t tid, const uint8_t* bad, AsrSalvage* s) {
+    memset(s, 0, sizeof(*s));
+    U32 E = asr_main_size_for(tid);
+    U32 bad_pages = (size + ASR_RAW_PAGE - 1) / ASR_RAW_PAGE;
+    if (!E || size < E) {
+        snprintf(s->text, sizeof(s->text), "salvage: not possible (unsupported title or image smaller than the main)\n");
+        return -1;
+    }
+    U32 maxsp = pkm_max_species(E);
+    s->pkm_image = pkm_count(img, size, maxsp, bad, 0, bad_pages);
+
+    // copies of the main: the block table magic sits at main + E - 0x200 + 0x10 (Gen6) or + 0x14 (Gen7)
+    U32 cand[4], cand_ok[4], nc = 0;
+    for (U32 i = 0; i + 4 <= size && nc < 4; i += 4) {
+        if (memcmp(img + i, "BEEF", 4) && memcmp(img + i, "FEEB", 4)) continue;
+        if (page_bad(bad, bad_pages, i)) continue;
+        for (U32 mo = 0x10; mo <= 0x14; mo += 4) {
+            if (i < E - 0x200 + mo) continue;
+            U32 st = i - (E - 0x200 + mo);
+            if ((U64) st + E > size) continue;
+            GBlk b[MAX_GBLK];
+            int n = oras_blocks(img + st, E, b);
+            if (n < 8) continue;
+            int dup = 0;
+            for (U32 k = 0; k < nc; k++) dup |= (cand[k] == st);
+            if (dup) continue;
+            U32 ok = 0;
+            for (int k = 0; k < n; k++) if (block_crc(img + st, E, b[k].id, b[k].off, b[k].len) == b[k].ck) ok++;
+            cand[nc] = st; cand_ok[nc] = ok; nc++;
+            break;
+        }
+    }
+    s->copies = nc;
+    int l;
+    if (!nc) {
+        snprintf(s->text, sizeof(s->text),
+            "salvage: no copy of the main found (its block table is not in a readable part of the save)\n"
+            "salvage: Pokemon with a valid checksum in the readable image: %lu (positions unknown)\n", (unsigned long) s->pkm_image);
+        return 0;
+    }
+    // best copy first (most blocks with a matching CRC16, then the lowest offset)
+    for (U32 a = 0; a < nc; a++) for (U32 b2 = a + 1; b2 < nc; b2++)
+        if (cand_ok[b2] > cand_ok[a] || (cand_ok[b2] == cand_ok[a] && cand[b2] < cand[a])) {
+            U32 t = cand[a]; cand[a] = cand[b2]; cand[b2] = t; t = cand_ok[a]; cand_ok[a] = cand_ok[b2]; cand_ok[b2] = t;
+        }
+    for (U32 k = 0; k < nc; k++) s->copy_off[k] = cand[k];
+
+    U8* m = (U8*) malloc(E);
+    if (!m) { snprintf(s->text, sizeof(s->text), "salvage: out of memory\n"); return -1; }
+    // start page by page: the first copy whose page is readable, else 0x00
+    for (U32 o = 0; o < E; ) {
+        U32 n = ASR_RAW_PAGE - ((cand[0] + o) % ASR_RAW_PAGE);
+        if (n > E - o) n = E - o;
+        int done = 0;
+        for (U32 k = 0; k < nc && !done; k++) {
+            // a page boundary of the image may fall inside this run for another copy: check both ends
+            if (page_bad(bad, bad_pages, cand[k] + o) || page_bad(bad, bad_pages, cand[k] + o + n - 1)) continue;
+            memcpy(m + o, img + cand[k] + o, n);
+            done = 1;
+        }
+        if (!done) { memset(m + o, 0, n); s->zero_bytes += n; }
+        o += n;
+    }
+    // then block by block: a block whose CRC16 matches in some copy comes whole from that copy (best copy first).
+    // Each copy is checked against its OWN block table when that is readable (the other DPFS copy can hold an older,
+    // self-consistent state of a block); the rebuilt table then gets that block's CRC16, so the main stays consistent.
+    GBlk b[MAX_GBLK];
+    int nb = oras_blocks(m, E, b);
+    if (nb < 0) nb = oras_blocks(img + cand[0], E, b);
+    if (nb < 0) nb = 0;
+    s->blocks = (U32) nb;
+    U32 tpos = E - 0x200 + ((memcmp(m + E - 0x200 + 0x10, "BEEF", 4) && memcmp(m + E - 0x200 + 0x10, "FEEB", 4)) ? 0x14 : 0x10) + 4;
+    for (int i = 0; i < nb; i++) {
+        if (block_crc(m, E, b[i].id, b[i].off, b[i].len) == b[i].ck) { s->blocks_ok++; continue; }
+        for (U32 k = 0; k < nc; k++) {
+            const U8* c = img + cand[k];
+            int readable = 1; // only readable bytes (a CRC match over unreadable pages would be a coincidence)
+            for (U32 o = b[i].off; o < b[i].off + b[i].len && readable; o += 0x100) readable = !page_bad(bad, bad_pages, cand[k] + o);
+            readable = readable && !page_bad(bad, bad_pages, cand[k] + b[i].off + b[i].len - 1);
+            if (!readable) continue;
+            uint16_t want = b[i].ck;
+            GBlk ob[MAX_GBLK];
+            int on = page_bad(bad, bad_pages, cand[k] + E - 0x200) ? -1 : oras_blocks(c, E, ob);
+            if (on > i && ob[i].id == b[i].id && ob[i].off == b[i].off && ob[i].len == b[i].len) want = ob[i].ck;
+            if (block_crc(c, E, b[i].id, b[i].off, b[i].len) != want) continue;
+            memcpy(m + b[i].off, c + b[i].off, b[i].len);
+            if (want != b[i].ck && tpos + 8 * (U32) i + 8 <= E) { m[tpos + 8*i + 6] = (U8) want; m[tpos + 8*i + 7] = (U8) (want >> 8); }
+            s->blocks_ok++; s->blocks_other_copy += (k != 0);
+            break;
+        }
+    }
+    // recount the bytes that stayed unreadable (zero bytes may have been replaced by a whole block from another copy)
+    s->zero_bytes = 0;
+    for (U32 o = 0; o < E; o++) {
+        int any = 0;
+        for (U32 k = 0; k < nc && !any; k++) any = !page_bad(bad, bad_pages, cand[k] + o);
+        if (!any) s->zero_bytes++;
+    }
+    s->main = m; s->main_size = E;
+    s->pkm_main = pkm_count(m, E, maxsp, NULL, 0, 0);
+    l = snprintf(s->text, sizeof(s->text),
+        "salvage: copies of the main found by their block table: %lu (image offsets", (unsigned long) nc);
+    for (U32 k = 0; k < nc && l > 0 && (size_t) l < sizeof(s->text); k++)
+        l += snprintf(s->text + l, sizeof(s->text) - l, " 0x%lX", (unsigned long) cand[k]);
+    if (l > 0 && (size_t) l < sizeof(s->text))
+        snprintf(s->text + l, sizeof(s->text) - l, ")\n"
+            "salvage: rebuilt main 0x%lX bytes: game blocks %lu, CRC16 OK %lu (from another copy: %lu), unreadable bytes set to 0x00: 0x%lX (%lu%%)\n"
+            "salvage: Pokemon with a valid checksum: %lu in the rebuilt main, %lu in the readable image\n"
+            "salvage: UNVERIFIED - open it with NER Pokemon Recovery or PKHeX; do not restore it to the game as is\n",
+            (unsigned long) E, (unsigned long) s->blocks, (unsigned long) s->blocks_ok, (unsigned long) s->blocks_other_copy,
+            (unsigned long) s->zero_bytes, (unsigned long) ((U64) s->zero_bytes * 100u / E),
+            (unsigned long) s->pkm_main, (unsigned long) s->pkm_image);
+    return 0;
+}
+
+void asr_salvage_free(AsrSalvage* s) { free(s->main); s->main = NULL; }

@@ -269,5 +269,41 @@ bad = ["A:/title/00040000/00abcd00/data/00000002.sav", "A:/title/00040010/00abcd
 check("menu entry shown on valid shapes", all(cand(x) for x in good), str([x for x in good if not cand(x)]))
 check("menu entry hidden on other shapes", not any(cand(x) for x in bad), str([x for x in bad if cand(x)]))
 
+# 10. asr6: Pokemon cart whose save area came back mostly as a fixed pattern (no DISA): raw survey in the report,
+#     a partial main for NER Pokemon Recovery in 0:/gm9/out/ASR_<tid>_<ts> for NER/main, nothing in Checkpoint
+import importlib.util
+spec = importlib.util.spec_from_file_location("ts", os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_salvage_lib.py"))
+SL = importlib.util.module_from_spec(spec); spec.loader.exec_module(SL)
+rng = random.Random(10)
+PTID = "000400000011C500"
+mm = SL.make_main(rng)
+size = 0x100000
+dec = bytearray(rng.randbytes(size)); dec[0x1000:0x1000+SL.E] = mm; dec[0x80000:0x80000+SL.E] = mm
+badp = set(range(0x20000 // 0x800, 0x60000 // 0x800)) | {0, 1}
+raw = SL.survey_raw(badp, size // 0x800, rng)
+for p in badp: dec[p*0x800:(p+1)*0x800] = rng.randbytes(0x800)
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
+cart(c, bytes(dec), raw=raw, tid=PTID); open(c + "/TESTCART.txt", "w").write("Title ID     : %s\nSave Type    : CARD2\n" % PTID)
+o = run(c, sd)
+outs = glob.glob(f"{sd}/gm9/out/ASR_{PTID}_* for NER/main")
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_{PTID}_*.txt")[0], "rb").read().decode()
+check("asr6: failure prompt explains the raw check", "Result: FAILED" in o and "is not save data" in o and "Not a software error" in o, o[-900:])
+check("asr6: prompt points to the NER output", "Partial data for NER Pokemon" in o and "for NER/main" in o, o[-900:])
+check("asr6: partial main written outside Checkpoint", len(outs) == 1 and len(open(outs[0], "rb").read()) == SL.E and not glob.glob(f"{sd}/{CK}/*/*/main"))
+got = open(outs[0], "rb").read() if outs else b""
+check("asr6: partial main is right where readable", got[:0x200] == bytes(mm[:0x200]) and all(got[o] in (0, mm[o]) for o in range(0, SL.E, 13)))
+check("asr6: report has survey and salvage", "--- asr6 raw survey ---" in rep and "fixed pattern" in rep and "--- asr6 salvage for NER Pokemon Recovery ---" in rep and "UNVERIFIED" in rep, rep[-1500:])
+check("asr6: report CRLF", "\r\n" in rep and "\n" not in rep.replace("\r\n", ""))
+shutil.rmtree(t)
+
+# 11. asr6: a broken save with nothing usable: no NER folder, the prompt says so
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
+junk = rng.randbytes(size)
+cart(c, junk, raw=junk, tid=PTID); open(c + "/TESTCART.txt", "w").write("Title ID     : %s\nSave Type    : CARD2\n" % PTID)
+o = run(c, sd)
+check("asr6: nothing usable -> said, nothing written", "No usable parts found" in o and not glob.glob(f"{sd}/gm9/out/* for NER"), o[-600:])
+check("asr6: all-ciphertext raw -> no medium warning", "is not save data" not in o)
+shutil.rmtree(t)
+
 print("glue tests: %d checks passed, %d failed" % (NPASS, len(FAILS)))
 sys.exit(1 if FAILS else 0)

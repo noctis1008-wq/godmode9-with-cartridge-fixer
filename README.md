@@ -33,8 +33,9 @@ Everything from the original Cartridge Fixer 2.00 is unchanged and still availab
 | Lua's `stderr` message macro is a no-op (stderr was always discarded on the 3DS); this keeps newlib's second printf engine out of the ARM9 code region, which ASR would otherwise overflow | `arm9/source/lua/lauxlib.h` |
 | **ASR generic mode**: any 3DS cartridge title (no per-title support): automatic flash detection, every file of the save extracted with its folders, each file verified against the IVFC hash tree | `arm9/source/utils/asrcore.c` (generic section), `asrecovery.c` |
 | **ASR for digital (eShop) titles**: the save on the SD card (`[A/B]:/title/00040000/<id>/data/00000001.sav`) is handled like a cartridge save (Pokémon dedicated path or generic mode); CARD2 wording | `asrecovery.c`, `asrcore.c` (default-layout size guard) |
+| **ASR raw survey + partial main for NER Pokémon Recovery (asr6)**: when a Pokémon save cannot be recovered, the raw cart read is checked page by page (is it really encrypted save data?) and a partial, UNVERIFIED `main` is rebuilt from the readable copies for NER Pokémon Recovery / PKHeX ([details](#when-recovery-fails-raw-check-and-partial-data-asr6)) | `asrcore.c` (`asr_raw_survey`, `asr_salvage`), `asrecovery.c` |
 | Host test harness for the ASR core and glue (synthetic images only) | `tests/asr/` |
-| CI ships `GodMode9_RefFix.firm` and publishes it as a release (version string `build<N>-asr5-<commit>`) | `.github/workflows/ci.yml` |
+| CI ships `GodMode9_RefFix.firm` and publishes it as a release (version string `build<N>-asr6-<commit>`) | `.github/workflows/ci.yml` |
 
 **Notes and risks**
 
@@ -264,7 +265,16 @@ Not covered: **DS / DSi cartridges** (different save format; ASR says so and sto
 semantically damaged by the game itself; for Pokémon titles the dedicated path additionally uses the game's CRC16 blocks and can sometimes prove more than generic mode.
 The Pokémon path and its output are unchanged by generic mode.
 
-> **Status (asr5):** The core was checked on a PC against real Gen 6 data and a real Ultra Moon `main` (39/39 block CRCs).
+### When recovery fails: raw check and partial data (asr6)
+
+If no `main` can be recovered from a Pokémon cartridge save, ASR now does two more things before it gives up (read-only as always):
+
+1. **Raw check.** It looks at the save exactly as it came from the cart (`C:/<name>.sav`, still encrypted) in 2 KiB pages. On a CARD2 cart every page of a written save is ciphertext and looks random. Pages that do not (the same fixed pattern on many pages, all `0xFF`/`0x00`, other plain data) **did not come back from the cart as save data**: no key or parser can recover them. The prompt says how much of the save area is affected ("Not a software error"), and the report lists the page ranges.
+2. **Partial data for NER Pokémon Recovery.** It looks for copies of the game's `main` in the readable parts by their block table (the container keeps two copies), rebuilds one `main` block by block (a block whose CRC16 matches in some copy is taken whole from that copy; otherwise page by page from readable pages; unreadable bytes become `0x00`) and counts the Pokémon whose own checksum is valid. The file goes to `0:/gm9/out/ASR_<titleid>_<time> for NER/main` (or `salvage_image.bin` when no copy of the `main` was found but Pokémon were). Open it in **NER Pokémon Recovery** (or PKHeX) to take out what survived. It is **UNVERIFIED** and is never written to the Checkpoint folder: do not restore it to the game as is.
+
+Checked on a PC with synthetic data (`tests/asr/test_salvage.py`) and with a public test `main` damaged like a real cart (62% of the save area unreadable): NER Pokémon Recovery read the rebuilt `main` normally, with box positions, bag and trainer data.
+
+> **Status (asr6):** The core was checked on a PC against real Gen 6 data and a real Ultra Moon `main` (39/39 block CRCs).
 > **Hardware verification of this firm is still pending**, in particular on a real Gen 7 cartridge (the Gen 7 save container layout is assumed to equal Gen 6)
 > and salvage on a really corrupted cartridge. If something fails, please share the report file. Your save, `-priv.bin`, ROM and `main` are private: never post them.
 
@@ -315,6 +325,13 @@ The Pokémon path and its output are unchanged by generic mode.
 GodMode9の`.txt`が **CARD2** と表示するカートリッジ（第6世代のポケモンはすべてCARD2）は従来どおり動作し、画面とレポートに「save chip」ではなく「CARD2」と表示されます。
 
 対象外: **DS／DSiカートリッジ**（セーブ形式が異なります。その旨を表示して終了）。汎用モードはゲームのチェックサムを知らないため、「FULLY VERIFIED」でもゲーム側で壊れている可能性は残ります。ポケモンでは専用パスがゲームのCRC16も使うため、汎用モードより多くを証明できることがあります。ポケモンの処理と出力は汎用モードの追加で変わりません。
+
+#### 復元できなかったとき: 生データの確認と、不完全なデータの書き出し（asr6）
+
+ポケモンのセーブから `main` を復元できなかった場合、ASRはあきらめる前に次の2つを行います（読み取りのみ）。
+
+1. **生データの確認。** カートリッジから読んだままの（暗号化されたままの）`C:/<名前>.sav` を2KiBごとに調べます。CARD2のカートリッジでは、書き込まれたセーブはすべて暗号文なのでランダムに見えます。そう見えない部分（同じ固定パターンが何ページも続く、全部 `0xFF`/`0x00` など）は、**カートリッジがセーブデータとして返さなかった部分**で、鍵や解析では取り戻せません。画面にはその割合（「Not a software error」）、レポートには範囲を表示します。
+2. **NER Pokémon Recovery 用の不完全なデータ。** 読める部分から、ブロック表を手がかりに `main` のコピー（コンテナに2つあります）を探し、ブロックごとに1つの `main` に組み立てます（CRC16が合うブロックはそのコピーから丸ごと、合わなければ読めるページから。どのコピーでも読めないバイトは `0x00`）。自分のチェックサムが合うポケモンの数も数えます。ファイルは `0:/gm9/out/ASR_<タイトルID>_<時刻> for NER/main` に保存されます（`main` のコピーが見つからずポケモンだけ見つかった場合は `salvage_image.bin`）。**NER Pokémon Recovery**（またはPKHeX）で開いて、残っているものを取り出してください。**未検証**のデータなので、Checkpointのフォルダには書きません。そのままゲームに戻さないでください。
 
 **注意:** 実機での動作確認はまだです（汎用モードも未確認）。特に第7世代（サン・ムーン・USUM）はPC上での検証のみです。うまくいかない場合はレポートファイルを共有してください。セーブデータ、`-priv.bin`、ROM、`main` は公開しないでください。
 

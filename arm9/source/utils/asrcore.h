@@ -130,3 +130,44 @@ const char* asr_why_str(int why);
 int asr_blank_kind(const uint8_t* p, uint32_t n);
 // SPI wear leveling version (1 or 2) of a raw SPI dump, 0 if none
 int asr_spi_version(const uint8_t* raw, uint32_t raw_size);
+
+// ---------------------------------------------------------------------------
+// Raw survey + salvage for NER Pokemon Recovery (asr6)
+// ---------------------------------------------------------------------------
+// Raw survey: looks at the ENCRYPTED save as read from the cart (C:/<name>.sav), in 0x800-byte pages (NAND page
+// size). On a CARD2 cart every page of a written save is AES-CTR ciphertext (looks random). Pages that do not look
+// like ciphertext (a fixed pattern repeated over many pages, all 0xFF/0x00, other low-entropy data) did not come back
+// from the cart as save data: decryption and parsing cannot succeed for them, whatever the keys.
+#define ASR_RAW_PAGE 0x800
+enum { ASR_PG_CIPHER = 0, ASR_PG_PATTERN = 1, ASR_PG_FF = 2, ASR_PG_ZERO = 3, ASR_PG_LOW = 4 };
+typedef struct {
+    uint32_t pages, n[5];      // page count, pages per class (ASR_PG_*)
+    uint32_t pattern_pages;    // pages equal to the most frequent non-ciphertext page
+    uint8_t pattern_head[8];   // first bytes of that page (for the report)
+    uint8_t* cls;              // malloc'd, one ASR_PG_* per page (caller frees with asr_raw_free)
+    char text[1536];           // report text: summary + merged page ranges
+} AsrRawSurvey;
+int asr_raw_survey(const uint8_t* raw, uint32_t size, AsrRawSurvey* s);
+void asr_raw_free(AsrRawSurvey* s);
+
+// Salvage for NER Pokemon Recovery: used when no verified main could be built. Looks for copies of the game's main
+// in the decrypted image by their block table (footer), rebuilds ONE best-effort main block by block (a block whose
+// CRC16 matches in some copy is taken from that copy; otherwise page by page from readable pages, unreadable bytes
+// become 0x00) and counts the Pokemon whose own checksum is valid. bad (optional, from asr_raw_survey on a CARD2
+// cart: 1 per 0x800 page that is not ciphertext) marks image pages that are unreadable. The result is UNVERIFIED by
+// design: it is meant as input for NER Pokemon Recovery / PKHeX, never as a Checkpoint backup.
+typedef struct {
+    uint8_t* main;             // malloc'd rebuilt main (NULL if no copy of the main was found)
+    uint32_t main_size;
+    uint32_t copies;           // copies of the main found (by footer)
+    uint32_t copy_off[4];      // their offsets in the image
+    uint32_t blocks, blocks_ok, blocks_other_copy; // game blocks, blocks with a matching CRC16, of these taken from another copy
+    uint32_t zero_bytes;       // bytes of the rebuilt main that were unreadable in every copy (written as 0x00)
+    uint32_t pkm_image;        // distinct Pokemon (232-byte entries with a valid own checksum) in the readable image
+    uint32_t pkm_main;         // the same, inside the rebuilt main
+    char text[1024];           // report text
+} AsrSalvage;
+int asr_salvage(const uint8_t* img, uint32_t size, uint64_t tid, const uint8_t* bad, AsrSalvage* s);
+void asr_salvage_free(AsrSalvage* s);
+// 1 if the 232 bytes at p are an encrypted PK6/PK7 with a valid checksum and species 1..max_species
+int asr_pkm_valid(const uint8_t* p, uint32_t max_species);
