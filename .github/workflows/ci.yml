@@ -33,9 +33,9 @@ jobs:
           python3 -m pip install --break-system-packages cryptography git+https://github.com/TuxSH/firmtool.git
 
       - name: Build Project
-        # VERSION shows on the repair screen and in the logs: "build<N>-asr6-<commit>" (asr6 = bundled Advanced save recovery incl. generic mode with newest + previous state, and digital SD title saves),
+        # VERSION shows on the repair screen and in the logs: "build<N>-asr7-<commit>" (asr7 = bundled Advanced save recovery incl. generic mode, digital SD title saves, raw diagnosis without .dec.sav and SD copies of cart saves),
         # N being the release number (reffix-N) this build is published as
-        run: make release -j$(nproc) VERSION="build${{ github.run_number }}-asr6-$(echo $GITHUB_SHA | cut -c1-7)"
+        run: make release -j$(nproc) VERSION="build${{ github.run_number }}-asr7-$(echo $GITHUB_SHA | cut -c1-7)"
 
       - name: Prepare build artifact
         working-directory: release
@@ -63,13 +63,14 @@ jobs:
           make_latest: true
           files: release/GodMode9_RefFix.firm
           body: |
-            Cartridge Fixer with "Fix with reference image" and "Advanced save recovery" (ASR asr6).
+            Cartridge Fixer with "Fix with reference image" and "Advanced save recovery" (ASR asr7).
             ASR: Pokémon X/Y/OR/AS/Sun/Moon/Ultra Sun/Ultra Moon cartridge save -> Checkpoint main (dedicated path, game CRC checks),
             and NEW generic mode: the save of ANY 3DS cartridge title is analysed automatically (flash type/size/ID, wear leveling, blank or unformatted save),
             every file of the save file system is extracted with its folders to Checkpoint, and each file is reported as FULLY VERIFIED, RECOVERED FROM PREVIOUS COPY (verified) or UNVERIFIED (with byte ranges) using the save's IVFC hash tree. DS cartridges are not covered.
             asr4: when the newest save state has UNVERIFIED data and an older state differs, the newest state is saved to "advanced save recovery" (UNVERIFIED parts marked) and the complete older, hash-verified state to "advanced save recovery (prev state)" (same naming and conflict prompt as the Pokémon path); if both are identical only one copy is written.
             asr5: ASR also works on the save of DIGITAL (eShop) titles on the SD card: select A:/ or B:/title/00040000/<8 hex>/data/00000001.sav (SysNAND / EmuNAND SD; GodMode9 decrypts it) and choose "Advanced save recovery"; Pokémon X/Y/OR/AS/Sun/Moon/US/UM use the dedicated path, other titles generic mode. Read-only. CARD2 carts are now named as such in prompts and report. The default-layout fallback for a damaged DISA header is only used for 1 MiB saves.
             asr6: when a Pokémon save cannot be recovered, ASR checks the raw cart read (how much of the save area is really encrypted save data; a fixed pattern or blank pages mean the cart did not return them) and rebuilds a partial, UNVERIFIED main from whatever copies of the main are readable, for NER Pokémon Recovery / PKHeX: 0:/gm9/out/ASR_<tid>_<time> for NER/main (never written to Checkpoint).
+            asr7: when GodMode9 cannot set up a cart's save crypto (no C:/<name>.dec.sav), selecting the .sav runs a raw diagnosis instead of stopping: two reads compared (different = contact problem, identical = chip damage or header-only failure), page classes and 128 KiB regions with data, cart info and NCSD save-crypto flags in 0:/gm9/out/ASR_<tid>_<time>_noDec.txt, and optionally (default No) a "raw bundle" folder with .sav, -priv.bin and .txt for a rescuer. NEW: copies of cart dumps on the SD card: <titleid>_v<NN>.dec.sav, or the encrypted <titleid>_v<NN>.sav + .3ds/.trim.3ds (same game version) + -priv.bin (same cart) of a CARD2 cart, decrypted on the console with the same key code as the cart path (not yet verified on hardware).
             asr4 also frees ~11 KB of ARM9 code space (replaces newlib's __assert_func, which pulled in the integer printf engine).
             Branch reference-fix, commit ${{ github.sha }}. ASR has not been verified on real hardware yet (especially Gen 7 and generic mode).
             Copy GodMode9_RefFix.firm to SD:/luma/payloads/.

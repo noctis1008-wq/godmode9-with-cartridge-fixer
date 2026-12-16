@@ -34,8 +34,9 @@ Everything from the original Cartridge Fixer 2.00 is unchanged and still availab
 | **ASR generic mode**: any 3DS cartridge title (no per-title support): automatic flash detection, every file of the save extracted with its folders, each file verified against the IVFC hash tree | `arm9/source/utils/asrcore.c` (generic section), `asrecovery.c` |
 | **ASR for digital (eShop) titles**: the save on the SD card (`[A/B]:/title/00040000/<id>/data/00000001.sav`) is handled like a cartridge save (Pokémon dedicated path or generic mode); CARD2 wording | `asrecovery.c`, `asrcore.c` (default-layout size guard) |
 | **ASR raw survey + partial main for NER Pokémon Recovery (asr6)**: when a Pokémon save cannot be recovered, the raw cart read is checked page by page (is it really encrypted save data?) and a partial, UNVERIFIED `main` is rebuilt from the readable copies for NER Pokémon Recovery / PKHeX ([details](#when-recovery-fails-raw-check-and-partial-data-asr6)) | `asrcore.c` (`asr_raw_survey`, `asr_salvage`), `asrecovery.c` |
+| **ASR without `.dec.sav` and from SD copies (asr7)**: when GodMode9 cannot set up a cart's save crypto (no `.dec.sav`), the raw `.sav` is diagnosed instead (page classes, 128 KiB regions, two reads compared, report, optional bundle for a rescuer); copies of cart dumps on the SD card can be recovered: `<titleid>_v<NN>.dec.sav`, or the encrypted `<titleid>_v<NN>.sav` + `.3ds`/`.trim.3ds` + `-priv.bin` (decrypted on the console with the same key code as for the cart) ([details](#no-decsav-and-save-copies-on-the-sd-card-asr7)) | `asrecovery.c`, `asrcore.c` (`asr_dump_name`, `asr_raw_compare`, `asr_nodec_text`), `gamecart/save_ctr.c` (key setup from a buffer), `virtual/vcart.c` |
 | Host test harness for the ASR core and glue (synthetic images only) | `tests/asr/` |
-| CI ships `GodMode9_RefFix.firm` and publishes it as a release (version string `build<N>-asr6-<commit>`) | `.github/workflows/ci.yml` |
+| CI ships `GodMode9_RefFix.firm` and publishes it as a release (version string `build<N>-asr7-<commit>`) | `.github/workflows/ci.yml` |
 
 **Notes and risks**
 
@@ -278,6 +279,22 @@ Checked on a PC with synthetic data (`tests/asr/test_salvage.py`) and with a pub
 > **Hardware verification of this firm is still pending**, in particular on a real Gen 7 cartridge (the Gen 7 save container layout is assumed to equal Gen 6)
 > and salvage on a really corrupted cartridge. If something fails, please share the report file. Your save, `-priv.bin`, ROM and `main` are private: never post them.
 
+### No .dec.sav, and save copies on the SD card (asr7)
+
+**No `.dec.sav` on the cart.** GodMode9 lists `C:/<name>.dec.sav` only when it could build the cart's save key from the cart header. When it is missing but `C:/<name>.sav` is there, selecting the `.sav` (or `-priv.bin`) no longer just stops: ASR offers a **raw diagnosis** (read-only, nothing is decrypted, nothing goes to the cart or to Checkpoint):
+
+- the raw save is read **twice** and compared page by page. Reads that differ point to a **contact / communication problem** (clean the contacts, re-insert, dump again); identical reads with non-save pages point to **chip damage**; identical reads where everything looks like ciphertext point to a **header-only failure** (the save itself looks intact);
+- the 2 KiB pages are classified (ciphertext / fixed pattern such as `00 11 00 11` / all 0x00 / all 0xFF) and the 128 KiB regions that hold data are listed;
+- the cart info (`.txt`), the NCSD save-crypto flags from the `.3ds` header and the SHA-256 of both reads go into the report `0:/gm9/out/ASR_<titleid>_<time>_noDec.txt`;
+- optionally (default **No**) `.sav`, `-priv.bin` and `.txt` (and the second read if it differed) are copied to `0:/gm9/out/ASR_<titleid>_<time> raw bundle/` so the folder can be sent to a rescuer.
+
+**Copies on the SD card.** Copy the cart files from `C:` to the SD card (keep GodMode9's names, e.g. `000400000011C500_v02.dec.sav`). Selecting one of them now shows **Advanced save recovery** too (only files named `<16-digit title ID>_v<number>.dec.sav` / `.sav`; other files are not affected):
+
+- `<titleid>_v<NN>.dec.sav` (decrypted): recovered like the cart (Pokémon path / generic mode / salvage), output to the same places. The title ID comes from the file name; a `.3ds`/`.trim.3ds` with the same name is used for the title name.
+- `<titleid>_v<NN>.sav` (encrypted, CARD2 carts such as Pokémon X/Y/OR/AS): needs, next to it with the same name, the **`-priv.bin` of the same cart** (its unique ID is part of the key) and a **`.3ds` or `.trim.3ds` of the same game version** (it may come from another good cart of the same version). ASR builds the save key with the same code GodMode9 uses for an inserted cart, decrypts the copy on the console, checks that the result is a save container (DISA) and writes `<titleid>_v<NN>.dec.sav` next to it, then runs the normal recovery. The report says that the key came from the file header. If the decryption does not give a save (other game version, another cart's `-priv.bin`, damaged data), or a file is missing, the raw diagnosis above is run on the copy instead. SD copies of SPI-flash saves (encrypted) are not supported.
+
+> **Status (asr7):** checked on a PC only: the real key code (`gamecart/save_ctr.c`) runs in a host test with synthetic keys and gives the same key and the same plaintext for the cart path and the SD path. **On real hardware it still has to be confirmed that the SD `.sav` + `.3ds` + `-priv.bin` decryption gives exactly the same file as `C:/<name>.dec.sav` of a working cart.**
+
 **日本語.** 「Advanced save recovery」は、ポケモンのカートリッジからセーブデータ本体（`main`）を直接取り出し、Checkpoint の保存フォルダに書き出す機能です。
 カートリッジのセーブが壊れている場合は自動で修復（サルベージ）モードに切り替え、前の世代のデータやブロックごとのCRCを使って復元し、どこまで確実かを表示します。
 `boot9.bin` やROM、PCは不要です。
@@ -332,6 +349,22 @@ GodMode9の`.txt`が **CARD2** と表示するカートリッジ（第6世代の
 
 1. **生データの確認。** カートリッジから読んだままの（暗号化されたままの）`C:/<名前>.sav` を2KiBごとに調べます。CARD2のカートリッジでは、書き込まれたセーブはすべて暗号文なのでランダムに見えます。そう見えない部分（同じ固定パターンが何ページも続く、全部 `0xFF`/`0x00` など）は、**カートリッジがセーブデータとして返さなかった部分**で、鍵や解析では取り戻せません。画面にはその割合（「Not a software error」）、レポートには範囲を表示します。
 2. **NER Pokémon Recovery 用の不完全なデータ。** 読める部分から、ブロック表を手がかりに `main` のコピー（コンテナに2つあります）を探し、ブロックごとに1つの `main` に組み立てます（CRC16が合うブロックはそのコピーから丸ごと、合わなければ読めるページから。どのコピーでも読めないバイトは `0x00`）。自分のチェックサムが合うポケモンの数も数えます。ファイルは `0:/gm9/out/ASR_<タイトルID>_<時刻> for NER/main` に保存されます（`main` のコピーが見つからずポケモンだけ見つかった場合は `salvage_image.bin`）。**NER Pokémon Recovery**（またはPKHeX）で開いて、残っているものを取り出してください。**未検証**のデータなので、Checkpointのフォルダには書きません。そのままゲームに戻さないでください。
+
+#### .dec.sav が出ないとき・SDカード上のコピーから復元（asr7）
+
+**カートリッジで `.dec.sav` が出ないとき。** GodMode9は、カートリッジのヘッダーからセーブの鍵を作れたときだけ `C:/<名前>.dec.sav` を表示します。これが無くても `C:/<名前>.sav` があれば、`.sav`（または `-priv.bin`）を選ぶと**生データの診断**ができるようになりました（読み取りのみ。復号はせず、カートリッジにもCheckpointにも書きません）。
+
+- 生データを**2回**読んで比べます。毎回違えば**接触不良・通信の問題**（端子を掃除して挿し直し、もう一度吸い出す）、毎回同じでセーブでないページがあれば**チップの故障**、毎回同じで全部が暗号文に見えれば**ヘッダーだけの問題**（セーブ本体は無事に見える）と考えられます。
+- 2KiBごとに、暗号文・固定パターン（`00 11 00 11` など）・全部0x00・全部0xFFに分け、データのある128KB領域を表示します。
+- カートリッジ情報（`.txt`）、`.3ds` のヘッダーにあるセーブ暗号の設定値、2回の読み取りのSHA-256を、レポート `0:/gm9/out/ASR_<タイトルID>_<時刻>_noDec.txt` に書きます。
+- 希望すれば（既定は「いいえ」）、`.sav`・`-priv.bin`・`.txt`（2回の読み取りが違えば2回目も）を `0:/gm9/out/ASR_<タイトルID>_<時刻> raw bundle/` にまとめます。このフォルダを修復する人に送れば済みます。
+
+**SDカード上のコピーから。** `C:` のファイルをSDカードにコピーします（`000400000011C500_v02.dec.sav` のようなGodMode9の名前のまま）。そのファイルを選ぶと、**Advanced save recovery** が表示されます（`<16桁のタイトルID>_v<番号>.dec.sav` / `.sav` という名前のファイルだけ。ほかのファイルには影響しません）。
+
+- `<タイトルID>_v<NN>.dec.sav`（復号済み）: カートリッジと同じように復元し（ポケモン専用の処理・汎用モード・サルベージ）、同じ場所に保存します。タイトルIDはファイル名から読みます。同じ名前の `.3ds`/`.trim.3ds` があれば、ソフト名に使います。
+- `<タイトルID>_v<NN>.sav`（暗号化されたまま。ポケモンX・Y・OR・ASなどCARD2のカートリッジ）: 同じフォルダに同じ名前で、**同じカートリッジの `-priv.bin`**（カートリッジ固有のIDが鍵の材料です）と、**同じ版のソフトの `.3ds` か `.trim.3ds`**（同じ版なら別の正常なカートリッジから取ったものでも可）が必要です。カートリッジを挿したときと同じコードで鍵を作り、本体の中で復号し、セーブの入れ物（DISA）になっているかを確かめてから、隣に `<タイトルID>_v<NN>.dec.sav` を書き出し、通常の復元を行います。レポートには「鍵はファイルのヘッダーから作った」と書きます。復号してもセーブにならない場合（版が違う、別のカートリッジの `-priv.bin`、データの破損）や、ファイルが足りない場合は、代わりに上の生データの診断をします。SPIフラッシュのカートリッジの暗号化された `.sav` には対応していません。
+
+**注意（asr7）:** 確認はPC上だけです。実際の鍵のコード（`gamecart/save_ctr.c`）を、テスト用の鍵でPC上で動かし、カートリッジの経路とSDの経路で同じ鍵・同じ復号結果になることを確かめました。**実機で、正常なカートリッジの `C:/<名前>.dec.sav` と、SD上の `.sav` + `.3ds` + `-priv.bin` から作ったものが1バイトも違わないかの確認がまだです。**
 
 **注意:** 実機での動作確認はまだです（汎用モードも未確認）。特に第7世代（サン・ムーン・USUM）はPC上での検証のみです。うまくいかない場合はレポートファイルを共有してください。セーブデータ、`-priv.bin`、ROM、`main` は公開しないでください。
 

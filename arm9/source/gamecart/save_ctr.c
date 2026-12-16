@@ -6,6 +6,7 @@
 #include "sha.h"
 #include "types.h"
 #include "unittype.h"
+#include "save_ctr.h"
 #include <string.h>
 
 typedef struct SaveBlockmapHeader {
@@ -233,15 +234,19 @@ static u32 InitSaveWearLeveling(CartData *cdata, u32 header_offset) {
 
 // crypto
 
-static u32 InitCtrCardSaveCryptoKey(CartData *cdata) {
-    NcsdHeader *ncsd = (NcsdHeader *) (void *) cdata->header;
+// Save key setup from the NCSD header (hdr), the cart unique ID (first 0x40 bytes of the private header), the cart IDs
+// and a reader for the cart ROM (NCCH header, ExHeader, ExeFS header of partition 0). Used for the live cart (below)
+// and, by Advanced save recovery, for a cart dump on the SD card (.3ds/.trim.3ds + -priv.bin): same code, same keys.
+static u32 SetupCtrSaveKey(const u8* hdr, const u8* cart_unique_id, u32 cart_id, u32 cart_id2, bool has_save,
+                           CtrSaveRomRead rom_read, void* ctx) {
+    const NcsdHeader *ncsd = (const NcsdHeader *) (const void *) hdr;
     // save data crypto (if supported)
     u32 save_media_old = ncsd->partition_flags[7];
     u32 save_media_new = ncsd->partition_flags[3];
     u8 save_crypto_keysel_base = ncsd->partition_flags[1];
     u8 save_crypto_keysel_extra = ncsd->extra_save_keysel;
     s32 save_crypto_keysel = 0;
-    bool is_card2 = cdata->cart_id & 0x8000000;
+    bool is_card2 = cart_id & 0x8000000;
 
     bool supported_save_crypto =
         (save_media_old == 0 && save_media_new == 0) || /* SPI save flash (very old carts) */
@@ -250,7 +255,7 @@ static u32 InitCtrCardSaveCryptoKey(CartData *cdata) {
         is_card2 /* CARD2 */;
 
     // skip everything if there isn't save data or its crypto is not supported
-    if (cdata->save_type == CARD_SAVE_NONE || !supported_save_crypto) {
+    if (!has_save || !supported_save_crypto) {
         savectx.crypto_type = CARD_SAVE_CRYPTO_INVALID;
         return 1;
     }
@@ -276,15 +281,14 @@ static u32 InitCtrCardSaveCryptoKey(CartData *cdata) {
         NcchExtHeader exthdr;
     } hdrs;
 
-    ReadCartBytes(&hdrs, ncsd->partitions[0].offset * NCSD_MEDIA_UNIT, sizeof(hdrs), cdata, false);
+    rom_read(&hdrs, ncsd->partitions[0].offset * NCSD_MEDIA_UNIT, sizeof(hdrs), ctx);
     DecryptNcch(&hdrs.exthdr, NCCH_EXTHDR_OFFSET, sizeof(NcchExtHeader), &hdrs.ncch, NULL);
-    u8 *cart_unique_id = cdata->header + 0x4000;
 
     switch (save_crypto_keysel) {
         case 0: // "backup security version" -1
             memcpy(save_key_y, hdrs.exthdr.signature, 8);
-            memcpy(&save_key_y[8], &cdata->cart_id, 4);
-            memcpy(&save_key_y[12], &cdata->cart_id2, 4);
+            memcpy(&save_key_y[8], &cart_id, 4);
+            memcpy(&save_key_y[12], &cart_id2, 4);
             savectx.crypto_type = CARD_SAVE_CRYPTO_V0;
             break;
 
@@ -322,7 +326,7 @@ static u32 InitCtrCardSaveCryptoKey(CartData *cdata) {
             u8 tmpbuf[0x70];
 
             u32 in_ncch_offset = hdrs.ncch.offset_exefs * NCCH_MEDIA_UNIT + 0x1E0;
-            ReadCartBytes(&hash, ncsd->partitions[0].offset * NCSD_MEDIA_UNIT + in_ncch_offset, sizeof(hash), cdata, false);
+            rom_read(&hash, ncsd->partitions[0].offset * NCSD_MEDIA_UNIT + in_ncch_offset, sizeof(hash), ctx);
             DecryptNcch(hash, in_ncch_offset, sizeof(hash), &hdrs.ncch, NULL);
 
             memcpy(tmpbuf, hdrs.exthdr.signature, 8);
@@ -347,6 +351,41 @@ static u32 InitCtrCardSaveCryptoKey(CartData *cdata) {
     setup_aeskeyY(cmac_keyslot, save_key_y); // savedata CMAC key
     setup_aeskeyY(crypto_keyslot, save_key_y); // savedata crypto key
     return 0;
+}
+
+static u32 CartRomRead(void* buffer, u64 offset, u32 count, void* ctx) {
+    return ReadCartBytes(buffer, offset, count, (CartData*) ctx, false);
+}
+
+static u32 InitCtrCardSaveCryptoKey(CartData *cdata) {
+    return SetupCtrSaveKey(cdata->header, cdata->header + 0x4000, cdata->cart_id, cdata->cart_id2,
+                           cdata->save_type != CARD_SAVE_NONE, CartRomRead, cdata);
+}
+
+// Advanced save recovery: set up the save keys of a CARD2 cart from a dump on the SD card.
+// ncsd_hdr: first 0x200 bytes of the .3ds/.trim.3ds (any dump of the same game version), priv_hdr: the cart's own
+// -priv.bin (0x50 bytes: unique ID, cart ID, cart ID2), rom_read: reads the .3ds. Returns 0 on success, 2 if the
+// cart is not CARD2 (SPI flash saves need wear leveling: not supported here), 1 if the key could not be set up.
+// *crypto (optional): save crypto version (0..3). Overwrites the live cart's save keys: call RefreshVCartSaveCrypto().
+u32 SetupCtrCard2SaveKeyFromDump(const u8* ncsd_hdr, const u8* priv_hdr, CtrSaveRomRead rom_read, void* ctx, u32* crypto) {
+    u32 cart_id, cart_id2;
+    memcpy(&cart_id, priv_hdr + 0x40, 4);
+    memcpy(&cart_id2, priv_hdr + 0x44, 4);
+    if (!(cart_id & 0x8000000)) return 2;
+    u32 res = SetupCtrSaveKey(ncsd_hdr, priv_hdr, cart_id, cart_id2, true, rom_read, ctx);
+    if (crypto) *crypto = savectx.crypto_type;
+    return res;
+}
+
+// decrypt a whole CARD2 save read (the .sav) in place: the same AES-CTR stream as ReadDecryptedCard2Save (offset 0)
+void DecryptCtrCard2SaveBuffer(u8* buffer, u32 size) {
+    u8 ctr[16];
+    memset(ctr, 0, sizeof(ctr));
+    use_aeskey(savectx.crypto_type == CARD_SAVE_CRYPTO_V1_N3DS ? CARD_SAVE_CRYPTO_KEYSLOT_N3DS : CARD_SAVE_CRYPTO_KEYSLOT_O3DS);
+    for (u32 off = 0; off < size; off += 0x10000) {
+        u32 n = min(size - off, 0x10000);
+        ctr_decrypt_byte(buffer + off, buffer + off, n, off, AES_CNT_CART_SAVE_MODE, ctr);
+    }
 }
 
 u32 InitCtrCardSave(CartData *cdata) {

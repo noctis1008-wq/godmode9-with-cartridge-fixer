@@ -7,3 +7,5 @@ __pycache__/
 *.sav
 *.bin
 salvage_host
+asr7_host
+savectr_host

@@ -150,6 +150,17 @@ typedef struct {
 int asr_raw_survey(const uint8_t* raw, uint32_t size, AsrRawSurvey* s);
 void asr_raw_free(AsrRawSurvey* s);
 
+// asr7: GodMode9 cart dump file name "<16 hex digit title ID>_v<version>" + ".dec.sav" / ".sav" (case-insensitive), as
+// GodMode9 names the GAMECART files (C:/000400000011C500_v02.sav). Returns ASR_DN_DEC / ASR_DN_SAV (base = name
+// without the extension, tid = the title ID) or 0 for any other name.
+enum { ASR_DN_DEC = 1, ASR_DN_SAV = 2 };
+int asr_dump_name(const char* name, uint64_t* tid, char* base, size_t bsz);
+// asr7: two reads of the raw save, compared per 0x800 page: number of differing pages (0 = identical), *first = first one
+uint32_t asr_raw_compare(const uint8_t* a, const uint8_t* b, uint32_t size, uint32_t* first);
+// asr7: report section (rep) and a short prompt summary (brief) for the no-.dec.sav diagnosis: class ratios, 128 KiB
+// regions holding ciphertext, the result of the double read (reads = 2) and what it means. reads = 1: file copy.
+void asr_nodec_text(const AsrRawSurvey* sv, int reads, uint32_t ndiff, uint32_t first, char* rep, size_t rsz, char* brief, size_t bsz);
+
 // Salvage for NER Pokemon Recovery: used when no verified main could be built. Looks for copies of the game's main
 // in the decrypted image by their block table (footer), rebuilds ONE best-effort main block by block (a block whose
 // CRC16 matches in some copy is taken from that copy; otherwise page by page from readable pages, unreadable bytes

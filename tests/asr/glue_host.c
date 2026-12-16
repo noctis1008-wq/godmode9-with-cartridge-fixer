@@ -47,7 +47,15 @@ static bool wv(const char* p) { if (is_sdrv(p)) { printf("WRITE-VIOLATION %.40s\
 u32 DriveType(const char* p) { return !strncmp(p, "C:/", 3) ? DRV_CART : is_sdrv(p) ? (DRV_FAT | DRV_ALIAS | (p[0] == 'A' ? DRV_SYSNAND : DRV_EMUNAND)) : 0; }
 bool PathExist(const char* p) { struct stat st; return stat(mp(p), &st) == 0; }
 size_t FileGetSize(const char* p) { struct stat st; return stat(mp(p), &st) == 0 ? (size_t) st.st_size : 0; }
-size_t FileGetData(const char* p, void* d, size_t n, size_t o) { FILE* f = fopen(mp(p), "rb"); if (!f) return 0; fseek(f, o, SEEK_SET); size_t r = fread(d, 1, n, f); fclose(f); return r; }
+// $ASR_FLAKY=1: every read of the raw cart save C:/*.sav after the first returns one flipped byte per read in page 3 (bad contacts)
+size_t FileGetData(const char* p, void* d, size_t n, size_t o) {
+    static int nraw = 0;
+    FILE* f = fopen(mp(p), "rb"); if (!f) return 0; fseek(f, o, SEEK_SET); size_t r = fread(d, 1, n, f); fclose(f);
+    size_t pl = strlen(p);
+    if (getenv("ASR_FLAKY") && !strncmp(p, "C:/", 3) && pl > 4 && !strcasecmp(p + pl - 4, ".sav") && (pl < 8 || strcasecmp(p + pl - 8, ".dec.sav")) && r > 0x1900 && nraw++)
+        ((u8*) d)[0x1800 + (nraw & 0xFF)] ^= 0x5A;
+    return r;
+}
 bool FileSetData(const char* p, const void* d, size_t n, size_t o, bool c) { (void) o; (void) c; if (wv(p)) return false; FILE* f = fopen(mp(p), "wb"); if (!f) return false; size_t w = n ? fwrite(d, 1, n, f) : 0; fclose(f); return w == n; }
 FRESULT fvx_qread(const char* p, void* b, size_t o, UINT n, UINT* br) { size_t r = FileGetData(p, b, n, o); if (br) *br = (UINT) r; return r == n ? FR_OK : FR_DENIED; }
 static FRESULT mk(char* t) { struct stat st; if (stat(t, &st) == 0) return FR_OK; char* s = strrchr(t, '/'); if (!s) return FR_DENIED; *s = 0; FRESULT r = mk(t); *s = '/'; if (r) return r; return mkdir(t, 0755) == 0 ? FR_OK : FR_DENIED; }
@@ -60,7 +68,7 @@ FRESULT fvx_closedir(DIR* d) { if (d->h) closedir((struct __dirstream*) d->h); r
 bool CheckWritePermissions(const char* p) { (void) p; return true; }
 bool PathCopy(const char* dst, const char* src, u32* fl) { (void) fl; if (wv(dst)) return false; fvx_rmkpath(dst); char a[1024], cmd[2200]; snprintf(a, sizeof(a), "%s", mp(src)); snprintf(cmd, sizeof(cmd), "cp '%s' '%s'", a, mp(dst)); return system(cmd) == 0; }
 static void show(const char* k, const char* fmt, va_list ap) { printf("[%s] ", k); vprintf(fmt, ap); printf("\n"); }
-bool ShowPrompt(bool ask, const char* fmt, ...) { va_list ap; va_start(ap, fmt); show(ask ? "ASK" : "MSG", fmt, ap); va_end(ap); return ask ? (strstr(fmt, "diagnostics?") ? DIAG : 1) : true; }
+bool ShowPrompt(bool ask, const char* fmt, ...) { va_list ap; va_start(ap, fmt); show(ask ? "ASK" : "MSG", fmt, ap); va_end(ap); return ask ? (strstr(fmt, "diagnostics?") ? DIAG : strstr(fmt, "rescuer?") ? (getenv("ASR_BUNDLE") != NULL) : 1) : true; }
 void ShowString(const char* fmt, ...) { (void) fmt; }
 bool ShowProgress(u64 c, u64 t, const char* o) { (void) c; (void) t; (void) o; return true; }
 u32 ShowSelectPrompt(int n, const char** o, const char* fmt, ...) { (void) n; (void) o; va_list ap; va_start(ap, fmt); show("SELECT", fmt, ap); va_end(ap); return SELECT; }
@@ -84,6 +92,20 @@ u32 GetTitleIdTmdPath(char* out, const u64 tid, bool emu) {
     snprintf(out, 128, "%s/%s", dir, best);
     return 0;
 }
+// stand-ins for the CARD2 save key setup from a dump (gamecart/save_ctr.c; the real code is tested by savectr_host.c):
+// key "set up" = priv[0], the keystream is a simple function of it; fails like the real code for non-CARD2 (2) / bad header (1)
+typedef u32 (*CtrSaveRomRead)(void* buffer, u64 offset, u32 count, void* ctx);
+static u8 g_hkey; static int g_hkey_ok = 0;
+u32 SetupCtrCard2SaveKeyFromDump(const u8* ncsd, const u8* priv, CtrSaveRomRead rd, void* ctx, u32* crypto) {
+    u8 tmp[16];
+    if (!(priv[0x43] & 0x08)) return 2;
+    if (rd(tmp, 0x1000, 16, ctx) || ncsd[0x1FF] == 0xEE) return 1;
+    g_hkey = priv[0] ^ 0xA5; g_hkey_ok = 1; if (crypto) *crypto = 3;
+    printf("KEYSETUP-FROM-DUMP\n");
+    return 0;
+}
+void DecryptCtrCard2SaveBuffer(u8* b, u32 n) { if (!g_hkey_ok) { printf("DECRYPT-WITHOUT-KEY\n"); return; } for (u32 i = 0; i < n; i++) b[i] ^= (u8) (g_hkey + (i >> 9)); }
+void RefreshVCartSaveCrypto(void) { g_hkey_ok = 0; printf("REFRESH-CART-CRYPTO\n"); }
 #include "../../arm9/source/utils/asrecovery.c"
 int main(int argc, char** argv) {
     if (argc == 3 && !strcmp(argv[1], "--cand")) { printf("%d\n", AsrIsCandidate(argv[2]) ? 1 : 0); return 0; }

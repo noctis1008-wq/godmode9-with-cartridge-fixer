@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Test of the GodMode9 glue (asrecovery.c, generic path) against a fake cartridge folder, using glue_host.
 Synthetic data only (gensynth.py).  usage: python3 test_glue.py [path/to/glue_host]"""
-import os, subprocess, sys, tempfile, shutil, glob, random
+import os, subprocess, sys, tempfile, shutil, glob, random, hashlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gensynth import *
 
@@ -304,6 +304,157 @@ o = run(c, sd)
 check("asr6: nothing usable -> said, nothing written", "No usable parts found" in o and not glob.glob(f"{sd}/gm9/out/* for NER"), o[-600:])
 check("asr6: all-ciphertext raw -> no medium warning", "is not save data" not in o)
 shutil.rmtree(t)
+
+# ---------------------------------------------------------------------------------------------
+# asr7: no .dec.sav on the cart -> raw diagnosis; SD copies of cart dumps (.dec.sav, or .sav + .3ds + -priv.bin)
+# ---------------------------------------------------------------------------------------------
+def run_path(c, sd, path, env=None, sel=0):
+    out = subprocess.run([HOST, c, sd, path, str(sel), "0"], capture_output=True, text=True, timeout=120,
+                         env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0", **(env or {})))
+    check("glue_host exit", out.returncode == 0, out.stderr[-300:])
+    return out.stdout
+
+def og9_raw(rng, size=0x100000, regs=(0, 3, 7)):
+    pat = bytearray(0x800); pat[1] = pat[3] = 0x11
+    return b"".join(rng.randbytes(0x20000) if r in regs else bytes(pat) * 64 for r in range(size // 0x20000))
+
+CARD2_TXT = "Title ID     : %s\nProduct Code : CTR-P-ECLA\nCart ID      : 9802F8C2\nSave Type    : CARD2\n"
+rng = random.Random(12)
+
+# 12. cart without .dec.sav (GodMode9 could not set up the save crypto): report, nothing else written, no bundle by default
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
+raw = og9_raw(rng)
+cart(c, b"", raw=raw, tid=PTID); os.remove(c + "/TESTCART.dec.sav"); open(c + "/TESTCART.txt", "w").write(CARD2_TXT % PTID)
+before = tree_files(c)
+o = run(c, sd)
+reps = glob.glob(f"{sd}/gm9/out/ASR_{PTID}_*_noDec.txt")
+rep = open(reps[0], "rb").read().decode() if reps else ""
+check("nodec: asks to diagnose instead of giving up", "No decrypted save (.dec.sav)" in o and "could not set up" in o and "Diagnose the raw .sav" in o, o[:600])
+check("nodec: report written with the _noDec name", len(reps) == 1 and reps[0].endswith("_noDec.txt"), str(reps))
+check("nodec: report has ratios and regions", "ciphertext 37%, fixed pattern 62%" in rep and "128 KiB regions with ciphertext (of 8): 0 3 7" in rep, rep[:1500])
+check("nodec: two identical reads -> chip damage explained", "two reads of the raw save: IDENTICAL" in rep and "chip damage" in rep, rep[:1500])
+check("nodec: cart info copied", "Product Code : CTR-P-ECLA" in rep and "Save Type    : CARD2" in rep, rep[-2500:])
+check("nodec: NCSD fields", "NCSD header (C:/TESTCART.3ds): magic ok, save crypto flags [1]=00 [3]=00 [7]=00, extra keysel 00" in rep, rep[:900])
+check("nodec: raw survey and hashes", "--- raw survey ---" in rep and "fixed pattern page x320" in rep and "read 1 sha256: " + hashlib.sha256(raw).hexdigest() in rep, rep[:900])
+check("nodec: prompt summary", "Ciphertext 37%, pattern 62%" in o and "128K regions with data: 0 3 7" in o and "2 reads identical: chip damage?" in o, o)
+check("nodec: bundle offered, default no", "send to a rescuer?" in o and not glob.glob(f"{sd}/gm9/out/* raw bundle"), o[-600:])
+check("nodec: report CRLF", "\r\n" in rep and "\n" not in rep.replace("\r\n", ""))
+check("nodec: nothing written to the cart, Checkpoint or NER folders", tree_files(c) == before and not os.path.exists(f"{sd}/{CK}") and not glob.glob(f"{sd}/gm9/out/* for NER"))
+check("nodec: no save content in the prompts", raw[0x800:0x810].hex() not in o)
+shutil.rmtree(t)
+
+# 13. same, flaky contacts (reads differ) and bundle requested
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
+raw = og9_raw(rng, regs=range(8))
+cart(c, b"", raw=raw, tid=PTID); os.remove(c + "/TESTCART.dec.sav"); open(c + "/TESTCART.txt", "w").write(CARD2_TXT % PTID)
+o = run_path(c, sd, "C:/TESTCART-priv.bin", env={"ASR_FLAKY": "1", "ASR_BUNDLE": "1"})
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_{PTID}_*_noDec.txt")[0], "rb").read().decode()
+bd = glob.glob(f"{sd}/gm9/out/ASR_{PTID}_* raw bundle")
+bf = tree_files(bd[0]) if bd else {}
+check("nodec flaky: reads differ -> contact problem", "DIFFERENT (1 of 512 pages differ, first at 0x1800)" in rep and "CONTACT / COMMUNICATION" in rep and "contact problem?" in o, rep[:1500])
+check("nodec bundle: .sav, -priv.bin, .txt and the 2nd read", sorted(bf) == ["TESTCART-priv.bin", "TESTCART.sav", "TESTCART.txt", "read2_TESTCART.sav"], str(sorted(bf)))
+check("nodec bundle: first read stored as read", bf.get("TESTCART.sav") == raw and bf.get("read2_TESTCART.sav") != raw and len(bf.get("read2_TESTCART.sav", b"")) == len(raw))
+check("nodec bundle: in the report and prompt", "raw bundle: " + "0:/gm9/out/ASR_" in rep and "(4 files)" in rep and "Raw bundle:" in o, rep[-300:])
+shutil.rmtree(t)
+
+# 14. DS cart without .dec.sav keeps the DS message; 3DS cart with unreadable header (no title ID) is diagnosed
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
+cart(c, b"", raw=b"\xFF" * 0x80000, nds=True); os.remove(c + "/TESTCART.dec.sav")
+o = run(c, sd)
+check("nodec: DS cart -> DS message", "DS / DSi cartridges are not covered" in o and not glob.glob(f"{sd}/gm9/out/*"), o)
+shutil.rmtree(t)
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
+cart(c, b"", raw=b"\xFF" * 0x80000); os.remove(c + "/TESTCART.dec.sav"); open(c + "/TESTCART.3ds", "wb").write(b"\0" * 0x200)
+o = run(c, sd)
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_0000000000000000_*_noDec.txt")[0], "rb").read().decode()
+check("nodec: unreadable header -> diagnosed, header flagged", "magic MISSING" in rep and "BLANK" in rep, rep[:900])
+shutil.rmtree(t)
+
+# SD copies: synthetic "encryption" of the glue stub (key byte = priv[0] ^ 0xA5, the real crypto is tested by test_savectr.py)
+def stub_enc(dec, priv): k = priv[0] ^ 0xA5; return bytes(b ^ ((k + (i >> 9)) & 0xFF) for i, b in enumerate(dec))
+def dump_set(d, base, dec=None, raw=None, rom=True, priv=None, trim=False, txt=True, tid=TID):
+    os.makedirs(d, exist_ok=True)
+    if dec is not None: open(f"{d}/{base}.dec.sav", "wb").write(dec)
+    if raw is not None: open(f"{d}/{base}.sav", "wb").write(raw)
+    if priv is not None: open(f"{d}/{base}-priv.bin", "wb").write(priv)
+    if rom:
+        h = bytearray(0x200); h[0x100:0x104] = b"NCSD"; h[0x108:0x110] = int(tid, 16).to_bytes(8, "little")
+        open(f"{d}/{base}{'.trim.3ds' if trim else '.3ds'}", "wb").write(bytes(h) + b"\0" * 0x1000)
+    if txt: open(f"{d}/{base}.txt", "w").write(CARD2_TXT % tid)
+PRIV2 = bytes([0x37]) + rng.randbytes(0x3F) + (0x9802F8C2).to_bytes(4, "little") + bytes(4) + b"\xFF" * 8
+BASE = TID + "_v00"
+
+# 15. stage 1: a decrypted copy on SD -> normal generic pipeline, output to Checkpoint, report says it is a copy
+t = tempfile.mkdtemp(); c = t + "/nocart"; sd = t + "/sd"; os.makedirs(sd)
+dump_set(f"{sd}/dumps", BASE, dec=img, txt=False)
+o = run_path(c, sd, f"0:/dumps/{BASE}.dec.sav")
+dirs = glob.glob(f"{sd}/{CK}/0x0FFE0 *")
+got = tree_files(dirs[0] + "/advanced save recovery") if dirs else {}
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_{TID}_*.txt")[0], "rb").read().decode()
+check("sd dec copy: generic pipeline, every file", got == want and "Copy of a cart save (not the cart)" in o and "Read the save copy (read-only)" in o, o[:500])
+check("sd dec copy: report", "copy of a cartridge save on the SD card" in rep and "used as-is" in rep and "title ID: from the file name" in rep, rep[:900])
+check("sd dec copy: no key setup, nothing else written next to it", "KEYSETUP" not in o and sorted(os.listdir(f"{sd}/dumps")) == sorted([BASE + ".dec.sav", BASE + ".3ds"]))
+shutil.rmtree(t)
+
+# 16. stage 2: encrypted .sav + .trim.3ds + -priv.bin on SD -> decrypted next to it, generic pipeline, cart keys restored
+t = tempfile.mkdtemp(); c = t + "/nocart"; sd = t + "/sd"; os.makedirs(sd)
+dump_set(f"{sd}/dumps", BASE, raw=stub_enc(img, PRIV2), priv=PRIV2, trim=True)
+o = run_path(c, sd, f"0:/dumps/{BASE}.sav")
+dirs = glob.glob(f"{sd}/{CK}/0x0FFE0 *")
+got = tree_files(dirs[0] + "/advanced save recovery") if dirs else {}
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_{TID}_*.txt")[0], "rb").read().decode()
+check("sd enc copy: asks before decrypting", "Encrypted cart save copy. Decrypt it" in o and f"0:/dumps/{BASE}.dec.sav" in o, o[:600])
+check("sd enc copy: key from the dump, then cart keys restored", "KEYSETUP-FROM-DUMP" in o and o.index("KEYSETUP-FROM-DUMP") < o.index("REFRESH-CART-CRYPTO"))
+check("sd enc copy: decrypted image written next to it", open(f"{sd}/dumps/{BASE}.dec.sav", "rb").read() == img)
+check("sd enc copy: generic pipeline, every file", got == want, "%d vs %d" % (len(got), len(want)))
+check("sd enc copy: report says the key came from the file header", "save key: built from the FILE header of 0:/dumps/" + BASE + ".trim.3ds" in rep and "not from a cart" in rep, rep[:1200])
+shutil.rmtree(t)
+
+# 17. stage 2 without .3ds: says what is needed, raw diagnosis of the copy, nothing decrypted
+t = tempfile.mkdtemp(); c = t + "/nocart"; sd = t + "/sd"; os.makedirs(sd)
+raw = og9_raw(rng)
+dump_set(f"{sd}/dumps", BASE, raw=raw, priv=PRIV2, rom=False)
+o = run_path(c, sd, f"0:/dumps/{BASE}.sav")
+reps = glob.glob(f"{sd}/gm9/out/ASR_{TID}_*_noDec.txt")
+rep = open(reps[0], "rb").read().decode() if reps else ""
+check("sd enc copy w/o .3ds: explains what is needed", "SAME game version" in o and "-priv.bin of THIS cart" in o and ".trim.3ds" in o, o[:700])
+check("sd enc copy w/o .3ds: one-read diagnosis report", len(reps) == 1 and "not done (file copy)" in rep and "NCSD header: not available (no .3ds)" in rep and "(of 8): 0 3 7" in rep, rep[:1200])
+check("sd enc copy w/o .3ds: no bundle offer, nothing decrypted, no Checkpoint", "rescuer?" not in o and "KEYSETUP" not in o and not os.path.exists(f"{sd}/dumps/{BASE}.dec.sav") and not os.path.exists(f"{sd}/{CK}"))
+shutil.rmtree(t)
+
+# 18. stage 2 with a wrong key (another cart's -priv.bin) / a non-CARD2 cart / a broken header: no .dec.sav, diagnosis
+for nm, pv, hdr_bad, want_msg in (("other cart's -priv.bin", bytes([0x99]) + PRIV2[1:], False, "no DISA"),
+                                  ("non-CARD2", PRIV2[:0x40] + (0x9000FEC2).to_bytes(4, "little") + PRIV2[0x44:], False, "not a CARD2 cart"),
+                                  ("key setup fails", PRIV2, True, "could not be set up")):
+    t = tempfile.mkdtemp(); c = t + "/nocart"; sd = t + "/sd"; os.makedirs(sd)
+    dump_set(f"{sd}/dumps", BASE, raw=stub_enc(img, PRIV2), priv=pv)
+    if hdr_bad:
+        h = bytearray(open(f"{sd}/dumps/{BASE}.3ds", "rb").read()); h[0x1FF] = 0xEE; open(f"{sd}/dumps/{BASE}.3ds", "wb").write(h)
+    o = run_path(c, sd, f"0:/dumps/{BASE}.sav")
+    reps = glob.glob(f"{sd}/gm9/out/ASR_{TID}_*_noDec.txt")
+    check("sd enc copy, %s: diagnosis with the reason" % nm, want_msg in o and len(reps) == 1 and want_msg in open(reps[0], "rb").read().decode(), o[:700])
+    check("sd enc copy, %s: no .dec.sav, no Checkpoint, cart keys restored" % nm, not os.path.exists(f"{sd}/dumps/{BASE}.dec.sav") and not os.path.exists(f"{sd}/{CK}") and "REFRESH-CART-CRYPTO" in o)
+    shutil.rmtree(t)
+
+# 19. stage 1 on the Pokemon path: broken save -> salvage uses the sibling raw .sav for the raw survey
+t = tempfile.mkdtemp(); c = t + "/nocart"; sd = t + "/sd"; os.makedirs(sd)
+mm = SL.make_main(rng); dec = bytearray(rng.randbytes(size)); dec[0x1000:0x1000+SL.E] = mm
+badp = set(range(0x20000 // 0x800, 0x60000 // 0x800)) | {0, 1}
+raw = SL.survey_raw(badp, size // 0x800, rng)
+PB = PTID + "_v02"
+dump_set(f"{sd}/x", PB, dec=bytes(dec), raw=raw, tid=PTID)
+o = run_path(c, sd, f"0:/x/{PB}.sav")
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_{PTID}_*.txt")[0], "rb").read().decode()
+check("sd dec copy, Pokemon: dedicated path, .dec.sav next to the .sav used", "Game: Pok" in o and "Read the save copy (read-only)" in o and "KEYSETUP" not in o, o[:500])
+check("sd dec copy, Pokemon: raw survey from the sibling .sav, NER output", "--- asr6 raw survey ---" in rep and "fixed pattern" in rep and glob.glob(f"{sd}/gm9/out/ASR_{PTID}_* for NER/main"), rep[-1500:])
+shutil.rmtree(t)
+
+# menu entries for SD copies
+good2 = ["0:/" + BASE + ".dec.sav", "0:/gm9/out/" + BASE + ".sav", "0:/x/000400000011c500_V02.SAV", "1:/" + BASE + ".dec.sav"]
+bad2 = ["0:/" + BASE + "-priv.bin", "0:/" + BASE + ".3ds", "0:/" + BASE + ".txt", "0:/" + BASE + ".trim.3ds", "0:/TESTCART.dec.sav",
+        "0:/gm9/out/ASR_" + TID + "_20261214_123456.dec.sav", "0:/x/read2_" + BASE + ".sav", "0:/x/" + BASE + "_read2.sav", "0:/main", "0:/x/00000001.sav"]
+check("menu entry shown on SD dump copies", all(cand(x) for x in good2), str([x for x in good2 if not cand(x)]))
+check("menu entry hidden on other SD files", not any(cand(x) for x in bad2), str([x for x in bad2 if cand(x)]))
 
 print("glue tests: %d checks passed, %d failed" % (NPASS, len(FAILS)))
 sys.exit(1 if FAILS else 0)

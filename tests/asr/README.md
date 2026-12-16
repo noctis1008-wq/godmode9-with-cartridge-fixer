@@ -23,6 +23,12 @@ mains from `test_salvage_lib.py`: block table, CRC16, encrypted PK6 entries) che
 taking a self-consistent block from the other copy (with its CRC16 written into the rebuilt table), no copy found, and no false Pokémon in random data.
 Invariant: a byte of the rebuilt main is the true byte of a readable copy, or `0x00`.
 
+## asr7: no .dec.sav, SD copies of cart dumps
+
+- `asr7_host` (39 checks): GodMode9 dump names (`asr_dump_name`: `<16 hex>_v<NN>.dec.sav` / `.sav` only), the double-read compare (`asr_raw_compare`) and the no-`.dec.sav` diagnosis text (`asr_nodec_text`: ratios, 128 KiB regions, contact problem / chip damage / header-only failure / blank / file copy).
+- `savectr_host` + `test_savectr.py` (40 checks): the REAL `arm9/source/gamecart/save_ctr.c` against host stand-ins (`ctrstub/`: header layouts, a synthetic AES key model, OpenSSL AES; needs `libssl-dev`). Synthetic `.3ds` / `-priv.bin` / plaintext; checks that the key Y from the dump path (`SetupCtrCard2SaveKeyFromDump` + `DecryptCtrCard2SaveBuffer`) equals the model and the live-cart path (`InitCtrCardSave` + `ReadDecryptedCtrCardSave` in odd chunks), byte-identical plaintext for keysel 1 / 2 / extra keysel / `.trim.3ds`, keysel 11 (O3DS refused, N3DS slot 0x1A), unknown keysel, non-CARD2, another cart's `-priv.bin` or another game version (no DISA), and a same-version `.3ds` from another cart (works).
+- `test_glue.py` cases 12-19: cart without `.dec.sav` (report `_noDec.txt`, nothing written to the cart / Checkpoint, bundle only on request, `$ASR_FLAKY` = differing reads), DS cart / unreadable header, SD `.dec.sav` copy (generic and Pokémon path), encrypted SD `.sav` + `.trim.3ds` + `-priv.bin` (decrypted next to it, cart keys restored), missing `.3ds`, wrong key / non-CARD2 / key setup failure, and the menu entry on SD file names.
+
 ## GodMode9 glue (asrecovery.c)
 
 `glue_host.c` compiles the real `asrecovery.c` against minimal stand-ins for the GodMode9 APIs (`gm9stub/`; `C:` and `0:` are plain folders) and drives `AdvancedSaveRecovery()`

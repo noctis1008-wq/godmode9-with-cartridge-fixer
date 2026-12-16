@@ -32,6 +32,12 @@ u32 InitVCartDrive(void) {
     return cart_init ? cdata->cart_id : 0;
 }
 
+// Advanced save recovery decrypts SD copies of cart saves with the same AES keyslots: restore the inserted cart's save keys
+void RefreshVCartSaveCrypto(void) {
+    if (cart_init && cdata && (cdata->cart_type & CART_CTR) && enable_dec_ctr_save)
+        enable_dec_ctr_save = InitCtrCardSave(cdata) == 0;
+}
+
 bool ReadVCartDir(VirtualFile* vfile, VirtualDir* vdir) {
     if (vdir->index < 0 && !cart_init)
         InitVCartDrive();

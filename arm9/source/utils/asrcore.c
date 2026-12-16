@@ -2377,3 +2377,94 @@ int asr_salvage(const uint8_t* img, uint32_t size, uint64_t tid, const uint8_t* 
 }
 
 void asr_salvage_free(AsrSalvage* s) { free(s->main); s->main = NULL; }
+
+// ---------------------------------------------------------------------------
+// asr7: no .dec.sav (GodMode9 could not set up the cart save crypto) and SD copies of cart dumps
+// ---------------------------------------------------------------------------
+static int hexval(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+int asr_dump_name(const char* name, uint64_t* tid, char* base, size_t bsz) {
+    U64 t = 0;
+    size_t i, len = strlen(name);
+    for (i = 0; i < 16; i++) {
+        int v = (i < len) ? hexval(name[i]) : -1;
+        if (v < 0) return 0;
+        t = (t << 4) | (U64) v;
+    }
+    if (len < 19 || name[16] != '_' || (name[17] != 'v' && name[17] != 'V')) return 0;
+    for (i = 18; i < len && name[i] >= '0' && name[i] <= '9'; i++);
+    if (i == 18 || i > 23) return 0;
+    int kind = !strcasecmp(name + i, ".dec.sav") ? ASR_DN_DEC : !strcasecmp(name + i, ".sav") ? ASR_DN_SAV : 0;
+    if (!kind || i + 1 > bsz) return 0;
+    if (base) { memcpy(base, name, i); base[i] = 0; }
+    if (tid) *tid = t;
+    return kind;
+}
+
+U32 asr_raw_compare(const uint8_t* a, const uint8_t* b, uint32_t size, uint32_t* first) {
+    U32 n = 0;
+    if (first) *first = 0;
+    for (U32 o = 0; o < size; o += ASR_RAW_PAGE) {
+        U32 k = (size - o < ASR_RAW_PAGE) ? size - o : ASR_RAW_PAGE;
+        if (memcmp(a + o, b + o, k)) { if (!n && first) *first = o; n++; }
+    }
+    return n;
+}
+
+void asr_nodec_text(const AsrRawSurvey* sv, int reads, uint32_t ndiff, uint32_t first, char* rep, size_t rsz, char* brief, size_t bsz) {
+    U32 np = sv->pages, nc = np - sv->n[ASR_PG_CIPHER];
+    U32 pct[5];
+    for (int k = 0; k < 5; k++) pct[k] = np ? sv->n[k] * 100u / np : 0;
+    char regs[96] = "", *w = regs;
+    U32 nreg = (np + 63) / 64, ndata = 0;
+    // 128 KiB regions (64 pages): which of them hold ciphertext
+    for (U32 r = 0; r < nreg && w < regs + sizeof(regs) - 8; r++) {
+        U32 c = 0;
+        for (U32 i = r * 64; i < np && i < r * 64 + 64; i++) c += (sv->cls[i] == ASR_PG_CIPHER);
+        if (c) { w += snprintf(w, regs + sizeof(regs) - w, " %lu", (unsigned long) r); ndata++; }
+    }
+    if (!ndata) snprintf(regs, sizeof(regs), " none");
+    const char* verdict;
+    if (sv->n[ASR_PG_FF] == np || sv->n[ASR_PG_ZERO] == np)
+        verdict = "The save area is BLANK (all 0xFF or all 0x00): the game never saved, the save was erased,\n"
+                  "or the cart returned no data at all. There is nothing to decrypt.\n";
+    else if (reads == 2 && ndiff)
+        verdict = "The two reads DIFFER: the cart does not return the same data twice. This points to a\n"
+                  "CONTACT / COMMUNICATION problem (dirty or worn contacts, loose slot), not to the save itself.\n"
+                  "Clean the contacts, re-insert and dump again. Do not trust any single read until two reads match.\n";
+    else if (reads == 2 && nc)
+        verdict = "The two reads are IDENTICAL, but part of the save area is not ciphertext: the cart returns\n"
+                  "the same wrong data every time. This points to damage of the cart's memory or controller\n"
+                  "(chip damage), or the save area really holds this data. Cleaning is unlikely to help,\n"
+                  "but compare with a dump after cleaning anyway.\n";
+    else if (reads == 2)
+        verdict = "The two reads are IDENTICAL and the whole save area looks like ciphertext: the save data\n"
+                  "itself looks intact. The missing .dec.sav then points to a HEADER-ONLY failure: GodMode9 could\n"
+                  "not build the save key from the cart header / ExHeader / private header. Clean the contacts and\n"
+                  "re-insert; or copy the .sav and -priv.bin to the SD card next to a .3ds/.trim.3ds dump of the SAME\n"
+                  "game version (this or any other good cart) and run Advanced save recovery on the SD copy.\n";
+    else
+        verdict = "Only one read (file copy, not the cart): run this on the cart to compare two reads.\n";
+    int l = snprintf(rep, rsz,
+        "--- asr7 raw diagnosis (no .dec.sav) ---\n"
+        "pages (0x%X bytes): %lu; ciphertext %lu%%, fixed pattern %lu%%, all 0x00 %lu%%, all 0xFF %lu%%, other %lu%%\n"
+        "128 KiB regions with ciphertext (of %lu):%s\n",
+        ASR_RAW_PAGE, (unsigned long) np, (unsigned long) pct[0], (unsigned long) pct[1], (unsigned long) pct[3],
+        (unsigned long) pct[2], (unsigned long) pct[4], (unsigned long) nreg, regs);
+    if (l > 0 && (size_t) l < rsz) {
+        int m = (reads != 2) ? snprintf(rep + l, rsz - l, "two reads of the raw save: not done (file copy)\n") :
+            ndiff ? snprintf(rep + l, rsz - l, "two reads of the raw save: DIFFERENT (%lu of %lu pages differ, first at 0x%lX)\n",
+                (unsigned long) ndiff, (unsigned long) np, (unsigned long) first)
+            : snprintf(rep + l, rsz - l, "two reads of the raw save: IDENTICAL (0 of %lu pages differ)\n", (unsigned long) np);
+        if (m > 0) l += m;
+    }
+    if (l > 0 && (size_t) l < rsz) snprintf(rep + l, rsz - l, "%s", verdict);
+    snprintf(brief, bsz, "Ciphertext %lu%%, pattern %lu%%,\n00: %lu%%, FF: %lu%%\n128K regions with data:%s\n%s",
+        (unsigned long) pct[0], (unsigned long) pct[1], (unsigned long) pct[3], (unsigned long) pct[2], regs,
+        reads != 2 ? "" : ndiff ? "2 reads DIFFER: contact problem?\n" : nc ? "2 reads identical: chip damage?\n" : "2 reads identical: header problem?\n");
+}
