@@ -2,30 +2,36 @@
   "storeInfo": {
     "title": "GodMode9 RefFix",
     "author": "ネル (noctis1008-wq)",
-    "description": "GodMode9 RefFix (build 31) を SD:/luma/payloads/GodMode9_RefFix.firm に保存します。通常の GodMode9.firm は上書きしません。",
+    "description": "GodMode9 RefFix の最新版を SD:/luma/payloads/GodMode9_RefFix.firm に保存します。通常の GodMode9.firm は上書きしません。",
     "file": "GodMode9_RefFix.unistore",
     "url": "https://raw.githubusercontent.com/noctis1008-wq/godmode9-with-cartridge-fixer/reference-fix/unistore/GodMode9_RefFix.unistore",
     "version": 3,
-    "revision": 1
+    "revision": 2
   },
   "storeContent": [
     {
       "info": {
-        "title": "GodMode9 RefFix (build 31)",
+        "title": "GodMode9 RefFix (最新版)",
         "author": "ネル (noctis1008-wq)",
-        "version": "build31-asr6",
-        "category": ["utility"],
-        "console": ["3DS"],
-        "description": "セーブデータ救出用の GodMode9 RefFix (build 31)。SD:/luma/payloads/GodMode9_RefFix.firm に保存します。起動: 電源を切り、START を押しながら電源オン → 一覧から GodMode9_RefFix を選ぶ。",
+        "version": "latest",
+        "category": [
+          "utility"
+        ],
+        "console": [
+          "3DS"
+        ],
+        "description": "セーブデータ救出用の GodMode9 RefFix の最新版。SD:/luma/payloads/GodMode9_RefFix.firm に保存します。起動: 電源を切り、START を押しながら電源オン → 一覧から GodMode9_RefFix を選ぶ。",
         "license": "gpl-2.0",
         "icon_index": -1,
         "last_updated": "2026-12-16 02:45 (UTC)"
       },
-      "GodMode9 RefFix (build 31) をダウンロード": [
+      "GodMode9 RefFix (最新版) をダウンロード": [
         {
-          "type": "downloadFile",
-          "file": "https://github.com/noctis1008-wq/godmode9-with-cartridge-fixer/releases/download/reffix-31/GodMode9_RefFix.firm",
+          "type": "downloadRelease",
+          "repo": "noctis1008-wq/godmode9-with-cartridge-fixer",
+          "file": "^GodMode9_RefFix\\.firm$",
           "output": "sdmc:/luma/payloads/GodMode9_RefFix.firm",
+          "includePrereleases": false,
           "message": "GodMode9_RefFix.firm をダウンロードしています……"
         }
       ]

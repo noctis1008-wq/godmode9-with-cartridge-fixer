@@ -1,6 +1,6 @@
 # 引き継ぎメモ — GodMode9 RefFix + Advanced save recovery(godmode9-with-cartridge-fixer)
 
-> **最新**: asr7(ブランチ `reference-fix`、2026-12-16)— 最後の記録 2026-12-16(記録したら、この行も書き直す)
+> **最新**: asr7(ブランチ `reference-fix`、2026-12-16)+ UniStore を最新版の取得に変更(2026-12-16)— 最後の記録 2026-12-16(記録したら、この行も書き直す)
 
 ## ⚠️ ルール(運営者の他のリポジトリと共通。人間も AI も)
 
@@ -18,7 +18,7 @@
 
 - asr7: (1) カートで `C:/<名前>.dec.sav` が無い(GM9 がセーブの鍵を作れない)とき、`.sav` を選ぶと生データを 2 回読んで比べ、2KiB ごとの分類・データのある 128KB 領域・`.txt`・NCSD のセーブ暗号フラグをレポート `0:/gm9/out/ASR_<tid>_<時刻>_noDec.txt` に書く。送付用フォルダ `ASR_<tid>_<時刻> raw bundle/` は既定「いいえ」。カートと Checkpoint には書かない。(2) SD 上のコピー: `<TID>_v<NN>.dec.sav` はそのまま通常の処理へ。暗号化された `<TID>_v<NN>.sav` は、同じ名前の `-priv.bin`(同じカート。固有 ID が鍵 Y の材料)と `.3ds`/`.trim.3ds`(同じ版なら別カートでも可)があれば、`save_ctr.c` の鍵作成(`SetupCtrSaveKey` に分けた。カートの経路は同じコード)で鍵を作り、本体で復号し、DISA を確かめて隣に `.dec.sav` を書いてから通常の処理へ。終わったら `RefreshVCartSaveCrypto()` で挿してあるカートの鍵を戻す。CARD2 のみ(SPI の暗号化コピーは未対応)。
 - ARM9 コード領域: asr7 で .text 519,300 B、残り約 4.8KB(`__text_e` 0x0807ECF4、上限 0x08080000)。DATAMEM の残りは約 20KB。
-- 遠隔導入用 UniStore: `unistore/GodMode9_RefFix.unistore`。Universal-Updater で QR から追加し、「GodMode9 RefFix (build 31)」を選ぶと、リリース reffix-31 の `GodMode9_RefFix.firm` を `sdmc:/luma/payloads/GodMode9_RefFix.firm` に保存する(通常の `GodMode9.firm` は上書きしない)。取得先は reffix-31 のタグ付き URL に固定(このブランチへの push ごとに CI が新しいリリースを出すため、`latest` は使わない)。実機では未確認。
+- 遠隔導入用 UniStore: `unistore/GodMode9_RefFix.unistore`(revision 2)。Universal-Updater で QR から追加し、「GodMode9 RefFix (最新版)」を選ぶと、`downloadRelease`(repo `noctis1008-wq/godmode9-with-cartridge-fixer`、asset 名 `^GodMode9_RefFix\.firm$`、`includePrereleases` false = GitHub の `/releases/latest`)で最新リリースの `GodMode9_RefFix.firm` を `sdmc:/luma/payloads/GodMode9_RefFix.firm` に保存する(通常の `GodMode9.firm` は上書きしない)。CI(`ci.yml` の最後の手順)がリリースを出したあと、`unistore/update_unistore.py` で項目の version(`build<N>`)と last_updated を書き換え、revision を 1 増やして、そのファイルだけを `[skip ci]` 付きでコミットする(Universal-Updater の「更新あり」の印のため)。この push は GITHUB_TOKEN なので CI を再び起動しない。実機では未確認。
 
 ## やり残し
 
@@ -28,10 +28,16 @@
 - 2026-12-15 に受け取ったアルファサファイアのカード: 生データの 62% が固定パターン(`00 11 00 11…`、128KB 単位)。同じ結果が何度読んでも出るか、運営者の確認待ち。
 - 汎用モードの失敗時にも生データの確認を出すか(いまはポケモンのみ)。
 - UniStore での遠隔導入を実機(Universal-Updater)で確かめる。
+- CI が UniStore を書き換えて push できるか(権限・ブランチ保護)を、次の CI の結果で確かめる。
 
 ---
 
 ## 作業ログ(新しいものが上)
+
+### 2026-12-16 — Grok Bot(UniStore を最新版の取得に変更)
+- やったこと: 運営者の指示「ストアファイルも自動で更新」により、`unistore/GodMode9_RefFix.unistore` を reffix-31 固定から最新リリースの取得に変更。`downloadFile` → `downloadRelease`(asset 名は `^GodMode9_RefFix\.firm$` で完全一致、`includePrereleases` false)。項目名を「GodMode9 RefFix (build 31)」から「GodMode9 RefFix (最新版)」へ、version を `latest` に、説明文からも build 31 を外し、revision を 2 に。CI の最後に、リリース後に UniStore の version と last_updated を書き換えて、そのファイルだけをコミットする手順を追加(`unistore/update_unistore.py`)。コードと版(asr7)は変えていない。
+- 確かめたこと: JSON として正しい。Universal-Updater のソース(`download.cpp` の `downloadFromRelease`、`script.cpp`)で、`includePrereleases` が false なら `/releases/latest` を読み、asset 名を `std::regex_match` で照合することを確認。「更新あり」の印は、前回ダウンロードしたときの項目の last_updated より、ストアの last_updated が文字列として大きいときに出る(`meta.cpp`)。GitHub API で、リリースはすべて prerelease ではなく、latest は reffix-33 で asset は `GodMode9_RefFix.firm` だけ。スクリプトは手元で動作確認。実機では未確認。
+- 次の人へ: この変更の push で CI が新しいリリースを出す。知人には常に最新の、実機で確かめていないかもしれないビルドが入る。
 
 ### 2026-12-16 — Grok Bot(asr7)
 - やったこと: (1) `.dec.sav` が無いカートの生データ診断(`AsrNoDec`: 2 回読み比べ、分類、128KB 領域、`.txt`、NCSD フラグ、`_noDec.txt` レポート、任意の raw bundle)。(2) SD 上のコピーからの復元: `.dec.sav`(段階 1)と、`.sav` + `.3ds`/`.trim.3ds` + `-priv.bin` の本体内復号(段階 2、CARD2 のみ)。`save_ctr.c` の鍵作成を `SetupCtrSaveKey`(ヘッダー・固有 ID・カート ID・ROM 読み出し関数を受け取る)に分け、カートは `CartRomRead` 経由で同じ処理。新規 `SetupCtrCard2SaveKeyFromDump` / `DecryptCtrCard2SaveBuffer`(`save_ctr.h`)、`RefreshVCartSaveCrypto`(`vcart.c/h`)。`asrcore` に `asr_dump_name` / `asr_raw_compare` / `asr_nodec_text`。`AsrIsCandidate` はカート以外のドライブでは `<16桁hex>_v<数字>.dec.sav` / `.sav` だけ。版を asr7 に(`ci.yml`・`ASR_BUILD_TAG`・README 英日)。

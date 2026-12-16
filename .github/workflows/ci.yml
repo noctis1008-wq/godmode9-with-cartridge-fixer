@@ -75,3 +75,24 @@ jobs:
             Branch reference-fix, commit ${{ github.sha }}. ASR has not been verified on real hardware yet (especially Gen 7 and generic mode).
             Copy GodMode9_RefFix.firm to SD:/luma/payloads/.
             Always-current download: https://github.com/${{ github.repository }}/releases/latest/download/GodMode9_RefFix.firm
+
+      # After the release is published, record the new build in the UniStore entry so that
+      # Universal-Updater shows its "update available" mark. The download itself always takes
+      # the latest release (downloadRelease), so this only affects the mark and the shown version.
+      # Only unistore/GodMode9_RefFix.unistore is committed. The push uses GITHUB_TOKEN, which
+      # does not start a new workflow run, and [skip ci] is added as a second guard.
+      - name: Update UniStore version after release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/reference-fix'
+        env:
+          BUILD: ${{ github.run_number }}
+        run: |
+          python3 unistore/update_unistore.py "$BUILD"
+          git add -- unistore/GodMode9_RefFix.unistore
+          if git diff --cached --quiet; then echo "UniStore unchanged"; exit 0; fi
+          if [ "$(git diff --cached --name-only)" != "unistore/GodMode9_RefFix.unistore" ]; then
+            echo "Unexpected staged files; not committing"; git diff --cached --name-only; exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "UniStore: record build $BUILD [skip ci]"
+          git push origin HEAD:reference-fix
