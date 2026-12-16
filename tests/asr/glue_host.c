@@ -4,6 +4,8 @@
 // The digital-title cases use fake SD drives: "A:/" -> $ASR_A, "B:/" -> $ASR_B (any write to them is reported as WRITE-VIOLATION).
 // <cart_dir> plays the "C:" drive (NAME.sav, NAME.dec.sav, NAME-priv.bin, NAME.3ds, NAME.txt), <sd_dir> the SD card ("0:").
 // All prompts are printed and auto-answered: yes/A; the select prompt answers [select] (default 0).
+// [diag] answers the result screen's "save the decrypted image for diagnostics?"; $ASR_NO=<text>: answer No to a prompt containing <text>.
+// Any write to C: (the cart) or A:/B: is reported as WRITE-VIOLATION and fails.
 #include <sys/stat.h>
 #include <dirent.h>
 #include "gm9stub.h"
@@ -43,7 +45,8 @@ static char* mp(const char* p) {
     return b;
 }
 static bool is_sdrv(const char* p) { return (p[0] == 'A' || p[0] == 'B') && p[1] == ':'; }
-static bool wv(const char* p) { if (is_sdrv(p)) { printf("WRITE-VIOLATION %.40s\n", p); return true; } return false; }
+// writes to the cart (C:) or the digital title drives (A:/B:) are violations
+static bool wv(const char* p) { if (is_sdrv(p) || !strncmp(p, "C:", 2)) { printf("WRITE-VIOLATION %.40s\n", p); return true; } return false; }
 u32 DriveType(const char* p) { return !strncmp(p, "C:/", 3) ? DRV_CART : is_sdrv(p) ? (DRV_FAT | DRV_ALIAS | (p[0] == 'A' ? DRV_SYSNAND : DRV_EMUNAND)) : 0; }
 bool PathExist(const char* p) { struct stat st; return stat(mp(p), &st) == 0; }
 size_t FileGetSize(const char* p) { struct stat st; return stat(mp(p), &st) == 0 ? (size_t) st.st_size : 0; }
@@ -68,7 +71,7 @@ FRESULT fvx_closedir(DIR* d) { if (d->h) closedir((struct __dirstream*) d->h); r
 bool CheckWritePermissions(const char* p) { (void) p; return true; }
 bool PathCopy(const char* dst, const char* src, u32* fl) { (void) fl; if (wv(dst)) return false; fvx_rmkpath(dst); char a[1024], cmd[2200]; snprintf(a, sizeof(a), "%s", mp(src)); snprintf(cmd, sizeof(cmd), "cp '%s' '%s'", a, mp(dst)); return system(cmd) == 0; }
 static void show(const char* k, const char* fmt, va_list ap) { printf("[%s] ", k); vprintf(fmt, ap); printf("\n"); }
-bool ShowPrompt(bool ask, const char* fmt, ...) { va_list ap; va_start(ap, fmt); show(ask ? "ASK" : "MSG", fmt, ap); va_end(ap); return ask ? (strstr(fmt, "diagnostics?") ? DIAG : strstr(fmt, "rescuer?") ? (getenv("ASR_BUNDLE") != NULL) : 1) : true; }
+bool ShowPrompt(bool ask, const char* fmt, ...) { va_list ap; va_start(ap, fmt); show(ask ? "ASK" : "MSG", fmt, ap); va_end(ap); return ask ? ((getenv("ASR_NO") && strstr(fmt, getenv("ASR_NO"))) ? 0 : strstr(fmt, "diagnostics?") ? DIAG : strstr(fmt, "rescuer?") ? (getenv("ASR_BUNDLE") != NULL) : 1) : true; }
 void ShowString(const char* fmt, ...) { (void) fmt; }
 bool ShowProgress(u64 c, u64 t, const char* o) { (void) c; (void) t; (void) o; return true; }
 u32 ShowSelectPrompt(int n, const char** o, const char* fmt, ...) { (void) n; (void) o; va_list ap; va_start(ap, fmt); show("SELECT", fmt, ap); va_end(ap); return SELECT; }

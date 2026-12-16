@@ -28,7 +28,7 @@ static void make_raw(uint8_t* raw, uint32_t size, uint32_t regmask) {
 static void nodec(const uint8_t* raw, uint32_t size, int reads, uint32_t ndiff, uint32_t first, char* rep, char* brief) {
     AsrRawSurvey sv;
     if (asr_raw_survey(raw, size, &sv) != 0) { check("survey", 0, "failed"); rep[0] = brief[0] = 0; return; }
-    asr_nodec_text(&sv, reads, ndiff, first, rep, 4096, brief, 200);
+    asr_nodec_text(&sv, reads, ndiff, first, rep, 4096, brief, 200, 0);
     asr_raw_free(&sv);
 }
 
@@ -82,7 +82,7 @@ int main(void) {
     check("smaller save: 3 regions", strstr(rep, "(of 3): 1\n") != NULL, rep);
     char small[64], sb[16];
     AsrRawSurvey sv; make_raw(a, size, 0x81); asr_raw_survey(a, size, &sv);
-    asr_nodec_text(&sv, 2, 1, 0x800, small, sizeof(small), sb, sizeof(sb));
+    asr_nodec_text(&sv, 2, 1, 0x800, small, sizeof(small), sb, sizeof(sb), 0);
     check("tiny buffers stay terminated", strlen(small) < sizeof(small) && strlen(sb) < sizeof(sb), NULL);
     asr_raw_free(&sv);
     free(a); free(b);

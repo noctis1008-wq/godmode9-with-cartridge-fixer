@@ -159,7 +159,9 @@ int asr_dump_name(const char* name, uint64_t* tid, char* base, size_t bsz);
 uint32_t asr_raw_compare(const uint8_t* a, const uint8_t* b, uint32_t size, uint32_t* first);
 // asr7: report section (rep) and a short prompt summary (brief) for the no-.dec.sav diagnosis: class ratios, 128 KiB
 // regions holding ciphertext, the result of the double read (reads = 2) and what it means. reads = 1: file copy.
-void asr_nodec_text(const AsrRawSurvey* sv, int reads, uint32_t ndiff, uint32_t first, char* rep, size_t rsz, char* brief, size_t bsz);
+// asr8: mode 0 = no decrypted image (the asr7 diagnosis wording), 1 = preflight of a CARD2 save that will be decrypted,
+// 2 = SPI flash image (the wear-leveling map is plain text: no medium verdict from the page classes)
+void asr_nodec_text(const AsrRawSurvey* sv, int reads, uint32_t ndiff, uint32_t first, char* rep, size_t rsz, char* brief, size_t bsz, int mode);
 
 // Salvage for NER Pokemon Recovery: used when no verified main could be built. Looks for copies of the game's main
 // in the decrypted image by their block table (footer), rebuilds ONE best-effort main block by block (a block whose

@@ -1,6 +1,6 @@
 # 引き継ぎメモ — GodMode9 RefFix + Advanced save recovery(godmode9-with-cartridge-fixer)
 
-> **最新**: asr7(ブランチ `reference-fix`、2026-12-16)+ UniStore を最新版の取得に変更(2026-12-16)— 最後の記録 2026-12-16(記録したら、この行も書き直す)
+> **最新**: asr8(ブランチ `reference-fix`、2026-12-16。ASR の流れの整理: 確認 1 回・事前チェック・実行ごとの出力フォルダ・結果画面 1 回)— 最後の記録 2026-12-16(記録したら、この行も書き直す)
 
 ## ⚠️ ルール(運営者の他のリポジトリと共通。人間も AI も)
 
@@ -12,27 +12,36 @@
 ## 現在の状態
 
 - RefFix(参照イメージでの修復)と ASR(セーブデータ高度復旧)は、どちらも**実機で最後まで確かめた例がまだない**。
-- ASR の版は `ci.yml` の VERSION(`build<N>-asr7-<commit>`)と `asrecovery.c` の `ASR_BUILD_TAG` にある。上げるときは両方と README をそろえる。
-- テスト: `cd tests/asr && make check`(汎用 788・グルー 147・asr6 サルベージ 43・asr7 単体 39・save_ctr 40。save_ctr のテストは `libssl-dev` が要る)。CI が firm を作って Releases に出す(CI はテストを走らせない)。
+- ASR の版は `ci.yml` の VERSION(`build<N>-asr8-<commit>`)と `asrecovery.c` の `ASR_BUILD_TAG` にある。上げるときは両方と README をそろえる。
+- テスト: `cd tests/asr && make check`(汎用 788・グルー 249・asr6 サルベージ 43・asr7 単体 39・save_ctr 40。save_ctr のテストは `libssl-dev` が要る)。CI が firm を作って Releases に出す(CI はテストを走らせない)。
 - asr6: ポケモンの `main` を復元できなかったとき、(1) 暗号化されたままの `C:/<名前>.sav` を 2KiB ごとに調べ(`asr_raw_survey`)、暗号文でない割合を画面とレポートに出す、(2) 読める部分から `main` のコピーをブロック表で探して 1 つに組み立て(`asr_salvage`)、`0:/gm9/out/ASR_<tid>_<時刻> for NER/main` に書く(Checkpoint には書かない)。NER Pokémon Recovery でそのまま読める(PC 上で確認済み)。
 
 - asr7: (1) カートで `C:/<名前>.dec.sav` が無い(GM9 がセーブの鍵を作れない)とき、`.sav` を選ぶと生データを 2 回読んで比べ、2KiB ごとの分類・データのある 128KB 領域・`.txt`・NCSD のセーブ暗号フラグをレポート `0:/gm9/out/ASR_<tid>_<時刻>_noDec.txt` に書く。送付用フォルダ `ASR_<tid>_<時刻> raw bundle/` は既定「いいえ」。カートと Checkpoint には書かない。(2) SD 上のコピー: `<TID>_v<NN>.dec.sav` はそのまま通常の処理へ。暗号化された `<TID>_v<NN>.sav` は、同じ名前の `-priv.bin`(同じカート。固有 ID が鍵 Y の材料)と `.3ds`/`.trim.3ds`(同じ版なら別カートでも可)があれば、`save_ctr.c` の鍵作成(`SetupCtrSaveKey` に分けた。カートの経路は同じコード)で鍵を作り、本体で復号し、DISA を確かめて隣に `.dec.sav` を書いてから通常の処理へ。終わったら `RefreshVCartSaveCrypto()` で挿してあるカートの鍵を戻す。CARD2 のみ(SPI の暗号化コピーは未対応)。
-- ARM9 コード領域: asr7 で .text 519,300 B、残り約 4.8KB(`__text_e` 0x0807ECF4、上限 0x08080000)。DATAMEM の残りは約 20KB。
-- 遠隔導入用 UniStore: `unistore/GodMode9_RefFix.unistore`(revision 2)。Universal-Updater で QR から追加し、「GodMode9 RefFix (最新版)」を選ぶと、`downloadRelease`(repo `noctis1008-wq/godmode9-with-cartridge-fixer`、asset 名 `^GodMode9_RefFix\.firm$`、`includePrereleases` false = GitHub の `/releases/latest`)で最新リリースの `GodMode9_RefFix.firm` を `sdmc:/luma/payloads/GodMode9_RefFix.firm` に保存する(通常の `GodMode9.firm` は上書きしない)。CI(`ci.yml` の最後の手順)がリリースを出したあと、`unistore/update_unistore.py` で項目の version(`build<N>`)と last_updated を書き換え、revision を 1 増やして、そのファイルだけを `[skip ci]` 付きでコミットする(Universal-Updater の「更新あり」の印のため)。この push は GITHUB_TOKEN なので CI を再び起動しない。実機では未確認。
+- asr8(流れの整理。`asrecovery.c` をほぼ書き直し、`AsrNoDec`/`AsrDecryptCopy`/`WriteReport`/`WriteGenReport` を 1 本の `AsrRunAll` にまとめた): 入力の判定 → **確認 1 回**(読むもの・出力フォルダ。B なら何も書かない)→ **事前チェック**(`PreflightRead`/`PreflightText`: 暗号化された生データがあれば `asr_raw_survey`。カートの `C:/<名前>.sav` は必ず 2 回読んで `asr_raw_compare`、SD の `.sav` は 1 回、`.dec.sav` コピーは隣の `.sav` があれば 1 回。SD タイトルと隣に `.sav` の無い `.dec.sav` は「not applicable (already decrypted)」。SPI は .txt の Save Type / ウェアレベリング / サイズ関係で判定し、ページ分類は参考のみ)→ **復号**(`DecryptStage`。カートは従来どおり GM9 の `.dec.sav` を読むだけ。SD の暗号化コピーは従来の鍵作成+`RefreshVCartSaveCrypto()`)→ 復元(ポケモン/汎用)→ **結果画面 1 回**(復号済み画像の保存は同じ画面で A/B、既定 B)。出力は実行ごとに `0:/gm9/out/ASR_<TID>_<時刻>/`: `report.txt`(CRLF、章は 1. input 2. preflight 3. decrypt / key source 4. recovery result 5. outputs written)、`raw/`(復号できないとき自動)、`<TID>_v<NN>.dec.sav`(SD の暗号化コピーの復号結果。元の隣には書かない。`AsrIsCandidate` がそのまま受け付けるので再実行できる)、`NER/main` か `NER/salvage_image.bin`、`files_UNVERIFIED/`(汎用モードで、ハッシュで検証できたファイルが 1 つも無いとき。Checkpoint には書かない)、任意の復号済み画像。Checkpoint の出力・名前・衝突時の選択は従来どおり(衝突時の「Cancel」は結果画面とレポートに書くだけ)。`asr_nodec_text` に引数 `mode` を追加(0 = 復号できない、1 = 復号できる CARD2 の事前チェック、2 = SPI)。
+- ARM9 コード領域: asr8 で `__text_e` 0x0807EBD4(asr7 は 0x0807ECF4)、残り 5,164 B(asr7 は 4,876 B、上限 0x08080000)。DATAMEM(`.rodata` に README の入った vram0.tar を含む)は `__bss_end` 0x080FC084、残り 16,252 B(asr7 は 20,428 B。README を足すとここが減るので、README の追記は短く)。firm 913,408 B。
+- 遠隔導入用 UniStore: `unistore/GodMode9_RefFix.unistore`(revision 2)。Universal-Updater で QR から追加し、「GodMode9 RefFix (最新版)」を選ぶと、`downloadRelease`(repo `noctis1008-wq/godmode9-with-cartridge-fixer`、asset 名 `^GodMode9_RefFix\.firm$`、`includePrereleases` false = GitHub の `/releases/latest`)で最新リリースの `GodMode9_RefFix.firm` を `sdmc:/luma/payloads/GodMode9_RefFix.firm` に保存する(通常の `GodMode9.firm` は上書きしない)。CI(`ci.yml` の最後の手順)がリリースを出したあと、`unistore/update_unistore.py` で項目の version(`build<N>`)と last_updated を書き換え、revision を 1 増やして、そのファイルだけを `[skip ci]` 付きでコミットする(Universal-Updater の「更新あり」の印のため)。この push は GITHUB_TOKEN なので CI を再び起動しない。**CI での書き換えは動作確認済み**(reffix-34 のあとに f2fc01f「UniStore: record build 34 [skip ci]」が作られ、新しいリリースは増えず、ループもしなかった)。Universal-Updater の実機では未確認。
 
 ## やり残し
 
-- 実機での確認(とくに asr6/asr7 の画面の文字数が下画面に収まるか)。
+- 実機での確認(とくに asr6/asr7/asr8 の画面の文字数が下画面に収まるか。asr8 の確認画面は、SD の暗号化コピーでファイルが足りないとき最大 18 行ほど)。
+- asr8 の実機確認: カートの成功・`.dec.sav` が出ないカート・SD のコピーで、`0:/gm9/out/ASR_<TID>_<時刻>/` の中身と `report.txt` が想定どおりか。カートの 2 回読みにかかる時間(SPI 1 MiB で数秒の見込み)。結果画面の A で復号済み画像が保存されるか(`PathCopy`)。
 - **asr7 の最重要の実機確認**: 正常なカートで、`C:/<名前>.dec.sav` と、SD にコピーした `.sav` + `.3ds`(または `.trim.3ds`)+ `-priv.bin` から ASR が作った `.dec.sav` が 1 バイトも違わないこと(PC では本物の `save_ctr.c` を合成鍵で動かして一致を確認済み。実機の AES・`DecryptNcch` は未確認)。そのあと、挿してあるカートの `C:/…dec.sav` が引き続き正しく読めること(鍵の戻し)。
 - asr7 の生データ診断(2 回読み)を、`.dec.sav` が出ないカートで実機確認。
 - 2026-12-15 に受け取ったアルファサファイアのカード: 生データの 62% が固定パターン(`00 11 00 11…`、128KB 単位)。同じ結果が何度読んでも出るか、運営者の確認待ち。
-- 汎用モードの失敗時にも生データの確認を出すか(いまはポケモンのみ)。
+- (asr8 で済み)汎用モードでも、すべての実行で生データの確認を出すようにした。
 - UniStore での遠隔導入を実機(Universal-Updater)で確かめる。
-- CI が UniStore を書き換えて push できるか(権限・ブランチ保護)を、次の CI の結果で確かめる。
+- (確認済み)CI が UniStore を書き換えて push できること(f2fc01f、ループなし)。
+- 流れの整理の残り(項目 1): カートの復号も `C:/<名前>.sav` から自前で行う 1 本の経路にして `RefreshVCartSaveCrypto()` をなくす。**asr7 の SD 復号が実機で `C:` の `.dec.sav` と一致すると確かめてから**。
 
 ---
 
 ## 作業ログ(新しいものが上)
+
+### 2026-12-16 — Grok Bot(asr8: ASR の流れの整理)
+- やったこと: 運営者の指示「合理化実行」により、提案した整理のうち 2〜5 を実装(1 = カートの復号経路の一本化は、asr7 の実機確認待ちのため手を付けていない。カートの復号経路は変えていない)。2: すべての入力で事前チェック(生データの確認。カートは常に 2 回読み)、診断への 3 つの入口を 1 段にまとめ、成功時もレポートに入れる。3: 実行ごとに 1 つの出力フォルダ `0:/gm9/out/ASR_<TID>_<時刻>/`(`report.txt` 1 つ、章の順番固定)。`raw/` は復号できないとき自動でコピー(約 1 MiB と小さいので確認なし。レポートに明記)。SD の暗号化コピーの `.dec.sav` は出力フォルダへ(元の `.sav` の隣には書かない)。4: 確認は最初の 1 回と、最後の結果画面 1 回(復号済み画像の保存はその画面の A/B、既定 B)。5: 汎用モードの失敗(ハッシュで検証できたファイルが 1 つも無い/何も読めない)では、取り出せたファイルをフォルダ構造のまま `files_UNVERIFIED/` に書き、Checkpoint には書かない。版を asr8 に(`ci.yml`・`ASR_BUILD_TAG`・README 英日・リリース本文)。
+- 確かめたこと: `make check` 全部通過(汎用 788・グルー 249・サルベージ 43・asr7 39・save_ctr 40)。グルーは 147 → 249(新しい場合ごとに: フォルダの中身・`report.txt` の章の順番と CRLF・画面の数 2・Checkpoint の有無・カート/A:/B: への書き込みなし(glue_host が `C:` への書き込みも違反として止める)・元ファイルの隣に何も増えない・`0:/gm9/out` には実行フォルダだけ。確認画面で B なら何も書かない。出力フォルダの `.dec.sav` を選び直して再実行できる)。`make release` が通る。実機では未確認。
+- 決めたこと: カートは常に 2 回読む(1 MiB 程度をもう 1 回読むだけで、接触不良とチップ故障を見分けられる唯一の方法)。汎用モードの「失敗」は「検証できたファイルが 1 つも無い」に広げた(以前は 1 つも検証できなくても Checkpoint に書いていた。ゴミを Checkpoint から復元してしまわないため)。一部でも検証できれば、従来どおり Checkpoint に書く。
+- 次の人へ: 同じ秒に 2 回実行すると同じ出力フォルダを使う(実機ではまず起きない)。DATAMEM が README の分だけ減るので、README の追記は短くする。
 
 ### 2026-12-16 — Grok Bot(UniStore を最新版の取得に変更)
 - やったこと: 運営者の指示「ストアファイルも自動で更新」により、`unistore/GodMode9_RefFix.unistore` を reffix-31 固定から最新リリースの取得に変更。`downloadFile` → `downloadRelease`(asset 名は `^GodMode9_RefFix\.firm$` で完全一致、`includePrereleases` false)。項目名を「GodMode9 RefFix (build 31)」から「GodMode9 RefFix (最新版)」へ、version を `latest` に、説明文からも build 31 を外し、revision を 2 に。CI の最後に、リリース後に UniStore の version と last_updated を書き換えて、そのファイルだけをコミットする手順を追加(`unistore/update_unistore.py`)。コードと版(asr7)は変えていない。

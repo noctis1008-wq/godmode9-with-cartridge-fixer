@@ -2416,7 +2416,7 @@ U32 asr_raw_compare(const uint8_t* a, const uint8_t* b, uint32_t size, uint32_t*
     return n;
 }
 
-void asr_nodec_text(const AsrRawSurvey* sv, int reads, uint32_t ndiff, uint32_t first, char* rep, size_t rsz, char* brief, size_t bsz) {
+void asr_nodec_text(const AsrRawSurvey* sv, int reads, uint32_t ndiff, uint32_t first, char* rep, size_t rsz, char* brief, size_t bsz, int mode) {
     U32 np = sv->pages, nc = np - sv->n[ASR_PG_CIPHER];
     U32 pct[5];
     for (int k = 0; k < 5; k++) pct[k] = np ? sv->n[k] * 100u / np : 0;
@@ -2437,11 +2437,15 @@ void asr_nodec_text(const AsrRawSurvey* sv, int reads, uint32_t ndiff, uint32_t 
         verdict = "The two reads DIFFER: the cart does not return the same data twice. This points to a\n"
                   "CONTACT / COMMUNICATION problem (dirty or worn contacts, loose slot), not to the save itself.\n"
                   "Clean the contacts, re-insert and dump again. Do not trust any single read until two reads match.\n";
+    else if (mode == 2)
+        verdict = "SPI flash image: its wear-leveling map is plain text, so the page classes are for information only.\n";
     else if (reads == 2 && nc)
         verdict = "The two reads are IDENTICAL, but part of the save area is not ciphertext: the cart returns\n"
                   "the same wrong data every time. This points to damage of the cart's memory or controller\n"
                   "(chip damage), or the save area really holds this data. Cleaning is unlikely to help,\n"
                   "but compare with a dump after cleaning anyway.\n";
+    else if (reads == 2 && mode == 1)
+        verdict = "The two reads are IDENTICAL and the whole save area looks like ciphertext: the raw read looks intact.\n";
     else if (reads == 2)
         verdict = "The two reads are IDENTICAL and the whole save area looks like ciphertext: the save data\n"
                   "itself looks intact. The missing .dec.sav then points to a HEADER-ONLY failure: GodMode9 could\n"
@@ -2451,10 +2455,10 @@ void asr_nodec_text(const AsrRawSurvey* sv, int reads, uint32_t ndiff, uint32_t 
     else
         verdict = "Only one read (file copy, not the cart): run this on the cart to compare two reads.\n";
     int l = snprintf(rep, rsz,
-        "--- asr7 raw diagnosis (no .dec.sav) ---\n"
+        "%s"
         "pages (0x%X bytes): %lu; ciphertext %lu%%, fixed pattern %lu%%, all 0x00 %lu%%, all 0xFF %lu%%, other %lu%%\n"
         "128 KiB regions with ciphertext (of %lu):%s\n",
-        ASR_RAW_PAGE, (unsigned long) np, (unsigned long) pct[0], (unsigned long) pct[1], (unsigned long) pct[3],
+        mode ? "--- raw read check (preflight) ---\n" : "--- asr7 raw diagnosis (no .dec.sav) ---\n", ASR_RAW_PAGE, (unsigned long) np, (unsigned long) pct[0], (unsigned long) pct[1], (unsigned long) pct[3],
         (unsigned long) pct[2], (unsigned long) pct[4], (unsigned long) nreg, regs);
     if (l > 0 && (size_t) l < rsz) {
         int m = (reads != 2) ? snprintf(rep + l, rsz - l, "two reads of the raw save: not done (file copy)\n") :
@@ -2466,5 +2470,6 @@ void asr_nodec_text(const AsrRawSurvey* sv, int reads, uint32_t ndiff, uint32_t 
     if (l > 0 && (size_t) l < rsz) snprintf(rep + l, rsz - l, "%s", verdict);
     snprintf(brief, bsz, "Ciphertext %lu%%, pattern %lu%%,\n00: %lu%%, FF: %lu%%\n128K regions with data:%s\n%s",
         (unsigned long) pct[0], (unsigned long) pct[1], (unsigned long) pct[3], (unsigned long) pct[2], regs,
-        reads != 2 ? "" : ndiff ? "2 reads DIFFER: contact problem?\n" : nc ? "2 reads identical: chip damage?\n" : "2 reads identical: header problem?\n");
+        reads != 2 ? "" : ndiff ? "2 reads DIFFER: contact problem?\n" : (mode == 2) ? "2 reads identical\n" : nc ? "2 reads identical: chip damage?\n" :
+        mode ? "2 reads identical: raw read OK\n" : "2 reads identical: header problem?\n");
 }

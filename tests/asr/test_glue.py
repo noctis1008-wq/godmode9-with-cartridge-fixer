@@ -13,6 +13,18 @@ def check(name, cond, info=""):
     if cond: NPASS += 1
     else: FAILS.append(name + " " + info); print("[FAIL]", name, info)
 
+def RUN(sd, tid=TID):
+    r = sorted(glob.glob(f"{sd}/gm9/out/ASR_{tid}_*"))
+    return r[-1] if r else "/nonexistent"
+def REP(sd, tid=TID):
+    p = RUN(sd, tid) + "/report.txt"
+    return open(p, "rb").read().decode() if os.path.exists(p) else ""
+def NPROMPTS(o): return sum(1 for l in o.splitlines() if l.startswith(("[ASK]", "[MSG]", "[SELECT]")))
+SECTIONS = ["=== 1. input ===", "=== 2. preflight: raw read check ===", "=== 3. decrypt / key source ===", "=== 4. recovery result", "=== 5. outputs written ==="]
+def SECTIONS_OK(rep):
+    i = [rep.find(x) for x in SECTIONS]
+    return all(k >= 0 for k in i) and i == sorted(i) and all(rep.count(x) == 1 for x in SECTIONS)
+
 def cart(d, dec, raw=None, tid=TID, nds=False, txt=True, name="TESTCART", priv=True):
     os.makedirs(d, exist_ok=True)
     open(f"{d}/{name}.dec.sav", "wb").write(dec)
@@ -56,7 +68,7 @@ dirs = glob.glob(f"{sd}/{CK}/0x0FFE0 *")
 check("checkpoint folder created with Checkpoint naming", len(dirs) == 1 and dirs[0].endswith("0x0FFE0 Host Test Game"), str(dirs))
 got = tree_files(dirs[0] + "/advanced save recovery") if dirs else {}
 check("every file written with its relative path", got == want, "%d vs %d files" % (len(got), len(want)))
-reps = glob.glob(f"{sd}/gm9/out/ASR_{TID}_*.txt")
+reps = glob.glob(f"{sd}/gm9/out/ASR_{TID}_*/report.txt")
 rep = open(reps[0], "rb").read().decode() if reps else ""
 check("report written", len(reps) == 1 and "GENERIC mode" in rep and "FULLY VERIFIED" in rep and "VERIFIED" in rep, rep[:200])
 check("report has chip facts", "save chip type (GM9): SPI" in rep and "621100" in rep and "wear leveling: not detected" in rep and "wear leveling resolved by GM9" in rep, rep[:600])
@@ -91,7 +103,7 @@ for j in sorted(info["parts"][0]["diff"])[:1] or [5]:
         for k in range(0, 0x1000, 7): b[o_ + k] ^= 0x5A
 t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
 cart(c, bytes(b)); o = run(c, sd)
-rep = open(glob.glob(f"{sd}/gm9/out/ASR_{TID}_*.txt")[0], "rb").read().decode()
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_{TID}_*/report.txt")[0], "rb").read().decode()
 check("damaged: unverified reported", "UNVERIFIED" in rep and "unverified range" in rep and "PARTIALLY" in o.upper() + rep.upper(), o[:500])
 check("damaged: warning in prompt", "UNVERIFIED" in o)
 check("damaged: files written", len(tree_files(glob.glob(f"{sd}/{CK}/0x0FFE0 *")[0] + "/advanced save recovery")) >= len(want) - 3)
@@ -107,8 +119,8 @@ for nm, kw, expect in (("blank flash", dict(dec=b"\xff" * 0x20000, raw=b"\xff" *
     check(nm + ": message", expect in o, o[-400:])
     check(nm + ": nothing in Checkpoint", not os.path.exists(f"{sd}/{CK}"))
     if nm in ("blank flash", "unformatted"):
-        r = glob.glob(f"{sd}/gm9/out/ASR_{TID}_*.txt"); check(nm + ": report", len(r) == 1 and "FAILED" in open(r[0]).read().upper() or "error" in open(r[0]).read())
-        check(nm + ": diagnostic image on request", len(glob.glob(f"{sd}/gm9/out/ASR_{TID}_*.dec.sav")) == 1)
+        r = glob.glob(f"{sd}/gm9/out/ASR_{TID}_*/report.txt"); check(nm + ": report", len(r) == 1 and "FAILED" in open(r[0]).read().upper() or "error" in open(r[0]).read())
+        check(nm + ": diagnostic image on request", len(glob.glob(f"{sd}/gm9/out/ASR_{TID}_*/TESTCART.dec.sav")) == 1)
     shutil.rmtree(t)
 
 # 6. both partitions: partB/ prefix
@@ -141,7 +153,7 @@ newest = tree_files(base + "/advanced save recovery"); older = tree_files(base +
 check("dual: both folders written", len(newest) > 0 and len(older) > 0, str(sorted(os.listdir(base))))
 check("dual: older folder is the complete older state", older == flat(T1_), "%d vs %d files" % (len(older), len(flat(T1_))))
 check("dual: main folder lists the newest-state files", set(newest) == set(flat(T2_)), str(sorted(set(newest) ^ set(flat(T2_)))))
-rep = open(glob.glob(f"{sd}/gm9/out/ASR_{TID}_*.txt")[0], "rb").read().decode()
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_{TID}_*/report.txt")[0], "rb").read().decode()
 check("dual: report names both folders and states", "previous state folder (older save state, complete copy):" in rep and "advanced save recovery (prev state)" in rep and "NEWEST save state" in rep and "PREVIOUS save state" in rep and "DIFFERS from the other state" in rep, rep[:900])
 check("dual: prompt names both folders", "Main folder = NEWEST state" in o and "(prev state)" in o and "UNVERIFIED" in o, o[-700:])
 # conflict handling covers both folders: new folder gets a timestamp on both
@@ -169,8 +181,8 @@ shutil.rmtree(t)
 t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
 cart(c, img); open(c + "/TESTCART.txt", "w").write("Title ID     : %s\nSave Type    : CARD2\n" % TID)
 o = run(c, sd)
-rep = open(glob.glob(f"{sd}/gm9/out/ASR_{TID}_*.txt")[0], "rb").read().decode()
-check("CARD2: prompt names CARD2, no chip", "Save type: CARD2 (no flash chip)" in o and "Save chip:" not in o and "Wear leveling: no" in o, o[:400])
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_{TID}_*/report.txt")[0], "rb").read().decode()
+check("CARD2: prompt names CARD2, no chip", "Save type: CARD2 (no flash chip)" in o and "Save chip:" not in o, o[:400])
 check("CARD2: report", "save chip type (GM9): CARD2 (CARD2:" in rep and "same size: no wear leveling" in rep and "wear leveling: not detected" in rep, rep[:700])
 check("CARD2: result as usual", "Result: FULLY VERIFIED" in o and len(tree_files(glob.glob(f"{sd}/{CK}/0x0FFE0 *")[0] + "/advanced save recovery")) == len(want))
 shutil.rmtree(t)
@@ -205,12 +217,12 @@ dirs = glob.glob(f"{sd}/{CK}/0x0ABCD *")
 check("sd generic: Checkpoint folder named from the TMD's SMDH", len(dirs) == 1 and dirs[0].endswith("0x0ABCD Host Test Game"), str(dirs))
 got = tree_files(dirs[0] + "/advanced save recovery") if dirs else {}
 check("sd generic: all files written (CMAC prefix ignored)", got == want, "%d vs %d" % (len(got), len(want)))
-reps = glob.glob(f"{sd}/gm9/out/ASR_00040000%08X_*.txt" % LO)
+reps = glob.glob(f"{sd}/gm9/out/ASR_00040000%08X_*/report.txt" % LO)
 rep = open(reps[0], "rb").read().decode() if reps else ""
 check("sd generic: prompt says SD title save, drive, no wear leveling", "SD title save (digital), drive A:" in o and "No wear leveling" in o and "Read the SD title save" in o and "Title ID: 00040000%08X" % LO in o, o[:500])
 check("sd generic: no cart wording", "Save chip" not in o and "cart save" not in o and "CARD2" not in o)
 check("sd generic: report", len(reps) == 1 and "SD title save of a digital title" in rep and "drive: A: (SysNAND SD)" in rep and "no wear leveling" in rep and "GENERIC mode" in rep, rep[:600])
-check("sd generic: diagnostic copy is the decrypted image", len(glob.glob(f"{sd}/gm9/out/ASR_00040000%08X_*.dec.sav" % LO)) == 1 and open(glob.glob(f"{sd}/gm9/out/ASR_00040000%08X_*.dec.sav" % LO)[0], "rb").read() == dimg)
+check("sd generic: diagnostic copy is the decrypted image", len(glob.glob(f"{sd}/gm9/out/ASR_00040000%08X_*/decrypted_save.bin" % LO)) == 1 and open(glob.glob(f"{sd}/gm9/out/ASR_00040000%08X_*/decrypted_save.bin" % LO)[0], "rb").read() == dimg)
 check("sd generic: SD drive untouched (read-only)", snap(A) == before and "WRITE-VIOLATION" not in o)
 shutil.rmtree(t)
 
@@ -218,7 +230,7 @@ shutil.rmtree(t)
 t = tempfile.mkdtemp(); Bd = t + "/B"; sd = t + "/sd"; os.makedirs(sd)
 mkdrive(Bd, LO, dimg, upper=True); before = snap(Bd)
 o = run_sd(sd, "B:/title/00040000/00ABCD00/data/00000001.sav", b=Bd)
-rep = open(glob.glob(f"{sd}/gm9/out/ASR_00040000%08X_*.txt" % LO)[0], "rb").read().decode()
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_00040000%08X_*/report.txt" % LO)[0], "rb").read().decode()
 check("sd B: drive B reported", "drive B:" in o and "drive: B: (EmuNAND SD)" in rep, o[:300])
 check("sd B: files written", tree_files(glob.glob(f"{sd}/{CK}/0x0ABCD *")[0] + "/advanced save recovery") == want)
 check("sd B: read-only", snap(Bd) == before and "WRITE-VIOLATION" not in o)
@@ -240,7 +252,7 @@ check("sd missing save: message", "SD title save not found" in o and not os.path
 # not a save (random bytes, wrong size): FAILED without the cart default layout
 mkdrive(A, LO, rnd(0x23000, 7)); o = run_sd(sd, "A:/title/00040000/00abcd00/data/00000001.sav", a=A)
 check("sd garbage: failed, nothing in Checkpoint", "Result: FAILED" in o and not os.path.exists(f"{sd}/{CK}"), o[-400:])
-rep = open(glob.glob(f"{sd}/gm9/out/ASR_00040000%08X_*.txt" % LO)[0], "rb").read().decode()
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_00040000%08X_*/report.txt" % LO)[0], "rb").read().decode()
 check("sd garbage: no default CARD2 layout guess for a non-1 MiB save", "default 1 MiB layout" not in rep and "default ORAS" not in rep, rep[:300])
 shutil.rmtree(t)
 
@@ -249,10 +261,10 @@ shutil.rmtree(t)
 t = tempfile.mkdtemp(); A = t + "/A"; sd = t + "/sd"; os.makedirs(sd)
 mkdrive(A, 0x0011C400, dimg); before = snap(A)
 o = run_sd(sd, "A:/title/00040000/0011C400/data/00000001.sav", a=A)
-rep = open(glob.glob(f"{sd}/gm9/out/ASR_000400000011C400_*.txt")[0], "rb").read().decode()
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_000400000011C400_*/report.txt")[0], "rb").read().decode()
 check("sd pokemon: routed to the Pokemon path", "Game: Pok" in o and "Read the SD title save (read-only)" in o and "generic mode" not in o, o[:400])
 check("sd pokemon: report mentions SD title save, not cart", "SD title save of a digital title" in rep and "cartridge:" not in rep and "-priv.bin" not in rep, rep[:500])
-check("sd pokemon: read-only, checkpoint output only, no crash on a non-Pokemon image", snap(A) == before and "WRITE-VIOLATION" not in o and "Report: " in o and "RESULT" in o)
+check("sd pokemon: read-only, checkpoint output only, no crash on a non-Pokemon image", snap(A) == before and "WRITE-VIOLATION" not in o and "Folder: " in o and "RESULT" in o)
 shutil.rmtree(t)
 
 # the menu entry: path shapes
@@ -285,14 +297,14 @@ for p in badp: dec[p*0x800:(p+1)*0x800] = rng.randbytes(0x800)
 t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
 cart(c, bytes(dec), raw=raw, tid=PTID); open(c + "/TESTCART.txt", "w").write("Title ID     : %s\nSave Type    : CARD2\n" % PTID)
 o = run(c, sd)
-outs = glob.glob(f"{sd}/gm9/out/ASR_{PTID}_* for NER/main")
-rep = open(glob.glob(f"{sd}/gm9/out/ASR_{PTID}_*.txt")[0], "rb").read().decode()
+outs = glob.glob(f"{sd}/gm9/out/ASR_{PTID}_*/NER/main")
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_{PTID}_*/report.txt")[0], "rb").read().decode()
 check("asr6: failure prompt explains the raw check", "Result: FAILED" in o and "is not save data" in o and "Not a software error" in o, o[-900:])
-check("asr6: prompt points to the NER output", "Partial data for NER Pokemon" in o and "for NER/main" in o, o[-900:])
+check("asr6: prompt points to the NER output", "Partial data for NER Pokemon" in o and "NER/main" in o, o[-900:])
 check("asr6: partial main written outside Checkpoint", len(outs) == 1 and len(open(outs[0], "rb").read()) == SL.E and not glob.glob(f"{sd}/{CK}/*/*/main"))
 got = open(outs[0], "rb").read() if outs else b""
 check("asr6: partial main is right where readable", got[:0x200] == bytes(mm[:0x200]) and all(got[o] in (0, mm[o]) for o in range(0, SL.E, 13)))
-check("asr6: report has survey and salvage", "--- asr6 raw survey ---" in rep and "fixed pattern" in rep and "--- asr6 salvage for NER Pokemon Recovery ---" in rep and "UNVERIFIED" in rep, rep[-1500:])
+check("asr6: report has survey and salvage", "--- raw survey ---" in rep and "fixed pattern" in rep and "--- salvage for NER Pokemon Recovery ---" in rep and "UNVERIFIED" in rep, rep[-1500:])
 check("asr6: report CRLF", "\r\n" in rep and "\n" not in rep.replace("\r\n", ""))
 shutil.rmtree(t)
 
@@ -301,7 +313,7 @@ t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
 junk = rng.randbytes(size)
 cart(c, junk, raw=junk, tid=PTID); open(c + "/TESTCART.txt", "w").write("Title ID     : %s\nSave Type    : CARD2\n" % PTID)
 o = run(c, sd)
-check("asr6: nothing usable -> said, nothing written", "No usable parts found" in o and not glob.glob(f"{sd}/gm9/out/* for NER"), o[-600:])
+check("asr6: nothing usable -> said, nothing written", "No usable parts found" in o and not glob.glob(f"{sd}/gm9/out/*/NER"), o[-600:])
 check("asr6: all-ciphertext raw -> no medium warning", "is not save data" not in o)
 shutil.rmtree(t)
 
@@ -327,19 +339,19 @@ raw = og9_raw(rng)
 cart(c, b"", raw=raw, tid=PTID); os.remove(c + "/TESTCART.dec.sav"); open(c + "/TESTCART.txt", "w").write(CARD2_TXT % PTID)
 before = tree_files(c)
 o = run(c, sd)
-reps = glob.glob(f"{sd}/gm9/out/ASR_{PTID}_*_noDec.txt")
+reps = glob.glob(f"{sd}/gm9/out/ASR_{PTID}_*/report.txt")
 rep = open(reps[0], "rb").read().decode() if reps else ""
-check("nodec: asks to diagnose instead of giving up", "No decrypted save (.dec.sav)" in o and "could not set up" in o and "Diagnose the raw .sav" in o, o[:600])
-check("nodec: report written with the _noDec name", len(reps) == 1 and reps[0].endswith("_noDec.txt"), str(reps))
+check("nodec: asks to diagnose instead of giving up", "No decrypted save (.dec.sav)" in o and "could not set up" in o and "Only the raw save is checked" in o, o[:600])
+check("nodec: report.txt in the run folder", len(reps) == 1 and reps[0].endswith("/report.txt"), str(reps))
 check("nodec: report has ratios and regions", "ciphertext 37%, fixed pattern 62%" in rep and "128 KiB regions with ciphertext (of 8): 0 3 7" in rep, rep[:1500])
 check("nodec: two identical reads -> chip damage explained", "two reads of the raw save: IDENTICAL" in rep and "chip damage" in rep, rep[:1500])
 check("nodec: cart info copied", "Product Code : CTR-P-ECLA" in rep and "Save Type    : CARD2" in rep, rep[-2500:])
 check("nodec: NCSD fields", "NCSD header (C:/TESTCART.3ds): magic ok, save crypto flags [1]=00 [3]=00 [7]=00, extra keysel 00" in rep, rep[:900])
 check("nodec: raw survey and hashes", "--- raw survey ---" in rep and "fixed pattern page x320" in rep and "read 1 sha256: " + hashlib.sha256(raw).hexdigest() in rep, rep[:900])
 check("nodec: prompt summary", "Ciphertext 37%, pattern 62%" in o and "128K regions with data: 0 3 7" in o and "2 reads identical: chip damage?" in o, o)
-check("nodec: bundle offered, default no", "send to a rescuer?" in o and not glob.glob(f"{sd}/gm9/out/* raw bundle"), o[-600:])
+check("nodec: raw files copied automatically, no extra prompt", "rescuer?" not in o and sorted(tree_files(RUN(sd, PTID) + "/raw")) == ["TESTCART-priv.bin", "TESTCART.sav", "TESTCART.txt"] and "copied automatically" in rep, o[-600:])
 check("nodec: report CRLF", "\r\n" in rep and "\n" not in rep.replace("\r\n", ""))
-check("nodec: nothing written to the cart, Checkpoint or NER folders", tree_files(c) == before and not os.path.exists(f"{sd}/{CK}") and not glob.glob(f"{sd}/gm9/out/* for NER"))
+check("nodec: nothing written to the cart, Checkpoint or NER folders", tree_files(c) == before and not os.path.exists(f"{sd}/{CK}") and not glob.glob(f"{sd}/gm9/out/*/NER"))
 check("nodec: no save content in the prompts", raw[0x800:0x810].hex() not in o)
 shutil.rmtree(t)
 
@@ -348,13 +360,13 @@ t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
 raw = og9_raw(rng, regs=range(8))
 cart(c, b"", raw=raw, tid=PTID); os.remove(c + "/TESTCART.dec.sav"); open(c + "/TESTCART.txt", "w").write(CARD2_TXT % PTID)
 o = run_path(c, sd, "C:/TESTCART-priv.bin", env={"ASR_FLAKY": "1", "ASR_BUNDLE": "1"})
-rep = open(glob.glob(f"{sd}/gm9/out/ASR_{PTID}_*_noDec.txt")[0], "rb").read().decode()
-bd = glob.glob(f"{sd}/gm9/out/ASR_{PTID}_* raw bundle")
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_{PTID}_*/report.txt")[0], "rb").read().decode()
+bd = glob.glob(f"{sd}/gm9/out/ASR_{PTID}_*/raw")
 bf = tree_files(bd[0]) if bd else {}
 check("nodec flaky: reads differ -> contact problem", "DIFFERENT (1 of 512 pages differ, first at 0x1800)" in rep and "CONTACT / COMMUNICATION" in rep and "contact problem?" in o, rep[:1500])
 check("nodec bundle: .sav, -priv.bin, .txt and the 2nd read", sorted(bf) == ["TESTCART-priv.bin", "TESTCART.sav", "TESTCART.txt", "read2_TESTCART.sav"], str(sorted(bf)))
 check("nodec bundle: first read stored as read", bf.get("TESTCART.sav") == raw and bf.get("read2_TESTCART.sav") != raw and len(bf.get("read2_TESTCART.sav", b"")) == len(raw))
-check("nodec bundle: in the report and prompt", "raw bundle: " + "0:/gm9/out/ASR_" in rep and "(4 files)" in rep and "Raw bundle:" in o, rep[-300:])
+check("nodec bundle: in the report and prompt", "raw/: " + "0:/gm9/out/ASR_" in rep and "(4 files" in rep and "Raw files copied to raw/" in o, rep[-600:])
 shutil.rmtree(t)
 
 # 14. DS cart without .dec.sav keeps the DS message; 3DS cart with unreadable header (no title ID) is diagnosed
@@ -366,7 +378,7 @@ shutil.rmtree(t)
 t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
 cart(c, b"", raw=b"\xFF" * 0x80000); os.remove(c + "/TESTCART.dec.sav"); open(c + "/TESTCART.3ds", "wb").write(b"\0" * 0x200)
 o = run(c, sd)
-rep = open(glob.glob(f"{sd}/gm9/out/ASR_0000000000000000_*_noDec.txt")[0], "rb").read().decode()
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_0000000000000000_*/report.txt")[0], "rb").read().decode()
 check("nodec: unreadable header -> diagnosed, header flagged", "magic MISSING" in rep and "BLANK" in rep, rep[:900])
 shutil.rmtree(t)
 
@@ -390,9 +402,9 @@ dump_set(f"{sd}/dumps", BASE, dec=img, txt=False)
 o = run_path(c, sd, f"0:/dumps/{BASE}.dec.sav")
 dirs = glob.glob(f"{sd}/{CK}/0x0FFE0 *")
 got = tree_files(dirs[0] + "/advanced save recovery") if dirs else {}
-rep = open(glob.glob(f"{sd}/gm9/out/ASR_{TID}_*.txt")[0], "rb").read().decode()
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_{TID}_*/report.txt")[0], "rb").read().decode()
 check("sd dec copy: generic pipeline, every file", got == want and "Copy of a cart save (not the cart)" in o and "Read the save copy (read-only)" in o, o[:500])
-check("sd dec copy: report", "copy of a cartridge save on the SD card" in rep and "used as-is" in rep and "title ID: from the file name" in rep, rep[:900])
+check("sd dec copy: report", "copy of a cartridge save on the SD card" in rep and "used as-is" in rep and "(from the file name)" in rep, rep[:900])
 check("sd dec copy: no key setup, nothing else written next to it", "KEYSETUP" not in o and sorted(os.listdir(f"{sd}/dumps")) == sorted([BASE + ".dec.sav", BASE + ".3ds"]))
 shutil.rmtree(t)
 
@@ -402,10 +414,10 @@ dump_set(f"{sd}/dumps", BASE, raw=stub_enc(img, PRIV2), priv=PRIV2, trim=True)
 o = run_path(c, sd, f"0:/dumps/{BASE}.sav")
 dirs = glob.glob(f"{sd}/{CK}/0x0FFE0 *")
 got = tree_files(dirs[0] + "/advanced save recovery") if dirs else {}
-rep = open(glob.glob(f"{sd}/gm9/out/ASR_{TID}_*.txt")[0], "rb").read().decode()
-check("sd enc copy: asks before decrypting", "Encrypted cart save copy. Decrypt it" in o and f"0:/dumps/{BASE}.dec.sav" in o, o[:600])
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_{TID}_*/report.txt")[0], "rb").read().decode()
+check("sd enc copy: the one confirmation says it decrypts, and where the output goes", "Encrypted copy: decrypt it with the" in o and f"0:/gm9/out/ASR_{TID}_" in o and NPROMPTS(o) == 2, o[:600])
 check("sd enc copy: key from the dump, then cart keys restored", "KEYSETUP-FROM-DUMP" in o and o.index("KEYSETUP-FROM-DUMP") < o.index("REFRESH-CART-CRYPTO"))
-check("sd enc copy: decrypted image written next to it", open(f"{sd}/dumps/{BASE}.dec.sav", "rb").read() == img)
+check("sd enc copy: decrypted image written into the run folder, not next to the .sav", open(RUN(sd) + f"/{BASE}.dec.sav", "rb").read() == img and not os.path.exists(f"{sd}/dumps/{BASE}.dec.sav"))
 check("sd enc copy: generic pipeline, every file", got == want, "%d vs %d" % (len(got), len(want)))
 check("sd enc copy: report says the key came from the file header", "save key: built from the FILE header of 0:/dumps/" + BASE + ".trim.3ds" in rep and "not from a cart" in rep, rep[:1200])
 shutil.rmtree(t)
@@ -415,7 +427,7 @@ t = tempfile.mkdtemp(); c = t + "/nocart"; sd = t + "/sd"; os.makedirs(sd)
 raw = og9_raw(rng)
 dump_set(f"{sd}/dumps", BASE, raw=raw, priv=PRIV2, rom=False)
 o = run_path(c, sd, f"0:/dumps/{BASE}.sav")
-reps = glob.glob(f"{sd}/gm9/out/ASR_{TID}_*_noDec.txt")
+reps = glob.glob(f"{sd}/gm9/out/ASR_{TID}_*/report.txt")
 rep = open(reps[0], "rb").read().decode() if reps else ""
 check("sd enc copy w/o .3ds: explains what is needed", "SAME game version" in o and "-priv.bin of THIS cart" in o and ".trim.3ds" in o, o[:700])
 check("sd enc copy w/o .3ds: one-read diagnosis report", len(reps) == 1 and "not done (file copy)" in rep and "NCSD header: not available (no .3ds)" in rep and "(of 8): 0 3 7" in rep, rep[:1200])
@@ -431,7 +443,7 @@ for nm, pv, hdr_bad, want_msg in (("other cart's -priv.bin", bytes([0x99]) + PRI
     if hdr_bad:
         h = bytearray(open(f"{sd}/dumps/{BASE}.3ds", "rb").read()); h[0x1FF] = 0xEE; open(f"{sd}/dumps/{BASE}.3ds", "wb").write(h)
     o = run_path(c, sd, f"0:/dumps/{BASE}.sav")
-    reps = glob.glob(f"{sd}/gm9/out/ASR_{TID}_*_noDec.txt")
+    reps = glob.glob(f"{sd}/gm9/out/ASR_{TID}_*/report.txt")
     check("sd enc copy, %s: diagnosis with the reason" % nm, want_msg in o and len(reps) == 1 and want_msg in open(reps[0], "rb").read().decode(), o[:700])
     check("sd enc copy, %s: no .dec.sav, no Checkpoint, cart keys restored" % nm, not os.path.exists(f"{sd}/dumps/{BASE}.dec.sav") and not os.path.exists(f"{sd}/{CK}") and "REFRESH-CART-CRYPTO" in o)
     shutil.rmtree(t)
@@ -444,9 +456,148 @@ raw = SL.survey_raw(badp, size // 0x800, rng)
 PB = PTID + "_v02"
 dump_set(f"{sd}/x", PB, dec=bytes(dec), raw=raw, tid=PTID)
 o = run_path(c, sd, f"0:/x/{PB}.sav")
-rep = open(glob.glob(f"{sd}/gm9/out/ASR_{PTID}_*.txt")[0], "rb").read().decode()
+rep = open(glob.glob(f"{sd}/gm9/out/ASR_{PTID}_*/report.txt")[0], "rb").read().decode()
 check("sd dec copy, Pokemon: dedicated path, .dec.sav next to the .sav used", "Game: Pok" in o and "Read the save copy (read-only)" in o and "KEYSETUP" not in o, o[:500])
-check("sd dec copy, Pokemon: raw survey from the sibling .sav, NER output", "--- asr6 raw survey ---" in rep and "fixed pattern" in rep and glob.glob(f"{sd}/gm9/out/ASR_{PTID}_* for NER/main"), rep[-1500:])
+check("sd dec copy, Pokemon: raw survey from the sibling .sav, NER output", "--- raw survey ---" in rep and "fixed pattern" in rep and glob.glob(f"{sd}/gm9/out/ASR_{PTID}_*/NER/main"), rep[-1500:])
+shutil.rmtree(t)
+
+
+# ---------------------------------------------------------------------------------------------
+# asr8: one confirmation + one result screen, one run folder per run (report.txt with 5 sections in order),
+#       preflight on every input with raw data, nothing written next to the sources or to the cart
+# ---------------------------------------------------------------------------------------------
+def layout(sd, tid=TID):
+    d = RUN(sd, tid)
+    return sorted(tree_files(d)) if os.path.isdir(d) else []
+def case_ok(nm, o, sd, tid, want_layout, ck, src_before=None, src_dir=None, prompts=2):
+    r = REP(sd, tid)
+    check(nm + ": run folder layout", layout(sd, tid) == sorted(want_layout), str(layout(sd, tid)))
+    check(nm + ": report sections 1-5 in order, CRLF", SECTIONS_OK(r) and "\r\n" in r and "\n" not in r.replace("\r\n", ""), r[:300])
+    check(nm + ": prompt count %d" % prompts, NPROMPTS(o) == prompts, str(NPROMPTS(o)) + o[:1500])
+    check(nm + ": Checkpoint %s" % ("written" if ck else "untouched"), os.path.exists(f"{sd}/{CK}") == ck)
+    check(nm + ": nothing written to the cart / A: / B:", "WRITE-VIOLATION" not in o)
+    if src_dir is not None: check(nm + ": nothing written next to the source files", tree_files(src_dir) == src_before, str(sorted(set(tree_files(src_dir)) ^ set(src_before))))
+    gm = sorted(os.listdir(f"{sd}/gm9/out")) if os.path.isdir(f"{sd}/gm9/out") else []
+    check(nm + ": only the run folder in 0:/gm9/out", len(gm) == 1 and gm[0].startswith("ASR_" + tid + "_"), str(gm))
+    return r
+
+# cart success (generic), diag image default No
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
+cart(c, img, raw=rnd(len(img), 71)); open(c + "/TESTCART.txt", "w").write(CARD2_TXT % TID); bc = tree_files(c)
+o = run(c, sd)
+r = case_ok("asr8 cart success", o, sd, TID, ["report.txt"], True, bc, c)
+check("asr8 cart success: preflight with two reads, raw read OK", "cartridge: always read twice" in r and "two reads of the raw save: IDENTICAL" in r and "raw read looks intact" in r and "Raw read check: OK" in o, r[:2500])
+check("asr8 cart success: key source is GodMode9's cart crypto", "key source: GodMode9's own cart save crypto" in r and "KEYSETUP" not in o and "REFRESH" not in o)
+check("asr8 cart success: confirmation names folder + Checkpoint", "Output folder:" in o and "Verified result: Checkpoint folder." in o)
+check("asr8 cart success: outputs section lists Checkpoint and default-No image", "Checkpoint output folder" in r and "decrypted image (diagnostics): not saved (default)" in r)
+o = run(c, sd, sel=3)
+check("asr8 cancel at the Checkpoint clash: report still written, cancel noted", "Cancelled: nothing was written" in o and "Checkpoint: cancelled" in REP(sd) and NPROMPTS(o) == 3, o[-500:])
+shutil.rmtree(t)
+# cart success with the diagnostic image chosen on the result screen
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
+cart(c, img, raw=img); open(c + "/TESTCART.txt", "w").write(CARD2_TXT % TID); bc = tree_files(c)
+o = run(c, sd, diag=1)
+case_ok("asr8 cart success + diag", o, sd, TID, ["report.txt", "TESTCART.dec.sav"], True, bc, c)
+check("asr8 diag image = the decrypted image", open(RUN(sd) + "/TESTCART.dec.sav", "rb").read() == img)
+shutil.rmtree(t)
+# cancel at the confirmation: nothing at all
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
+cart(c, img, raw=img)
+out = subprocess.run([HOST, c, sd, "C:/TESTCART.sav", "0", "0"], capture_output=True, text=True, timeout=120, env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0", ASR_NO="Continue?"))
+check("asr8 cancel at the confirmation: nothing written", out.returncode == 0 and not os.listdir(sd) and NPROMPTS(out.stdout) == 1, out.stdout[-300:])
+shutil.rmtree(t)
+
+# cart without .dec.sav: preflight only, raw/ copied automatically
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
+cart(c, b"", raw=og9_raw(rng), tid=PTID); os.remove(c + "/TESTCART.dec.sav"); open(c + "/TESTCART.txt", "w").write(CARD2_TXT % PTID); bc = tree_files(c)
+o = run(c, sd)
+r = case_ok("asr8 cart no .dec.sav", o, sd, PTID, ["report.txt", "raw/TESTCART.sav", "raw/TESTCART-priv.bin", "raw/TESTCART.txt"], False, bc, c)
+check("asr8 cart no .dec.sav: decrypt stage says why, no recovery", "NOT DECRYPTED: GodMode9 could not set up the cart save crypto" in r and "not attempted: no decrypted save image" in r)
+check("asr8 cart no .dec.sav: raw copy equals the cart read", open(RUN(sd, PTID) + "/raw/TESTCART.sav", "rb").read() == open(c + "/TESTCART.sav", "rb").read())
+shutil.rmtree(t)
+
+# SD decrypted copy (no sibling .sav): preflight not applicable
+t = tempfile.mkdtemp(); c = t + "/nocart"; sd = t + "/sd"; os.makedirs(sd)
+dump_set(f"{sd}/dumps", BASE, dec=img, txt=False); bs = tree_files(f"{sd}/dumps")
+o = run_path(c, sd, f"0:/dumps/{BASE}.dec.sav")
+r = case_ok("asr8 SD dec copy", o, sd, TID, ["report.txt"], True, bs, f"{sd}/dumps")
+check("asr8 SD dec copy: preflight not applicable", "preflight: not applicable (already decrypted" in r and "Raw read check" not in o)
+shutil.rmtree(t)
+
+# SD title save: preflight not applicable
+t = tempfile.mkdtemp(); A = t + "/A"; sd = t + "/sd"; os.makedirs(sd)
+mkdrive(A, LO, dimg); ba = snap(A)
+o = run_sd(sd, "A:/title/00040000/00abcd00/data/00000001.sav", a=A)
+r = case_ok("asr8 SD title save", o, sd, "00040000%08X" % LO, ["report.txt"], True, ba, A)
+check("asr8 SD title save: preflight not applicable", "preflight: not applicable (already decrypted" in r)
+shutil.rmtree(t)
+
+# SD encrypted copy, success: .dec.sav into the run folder, and it can be fed back in
+t = tempfile.mkdtemp(); c = t + "/nocart"; sd = t + "/sd"; os.makedirs(sd)
+dump_set(f"{sd}/dumps", BASE, raw=stub_enc(img, PRIV2), priv=PRIV2); bs = tree_files(f"{sd}/dumps")
+o = run_path(c, sd, f"0:/dumps/{BASE}.sav")
+r = case_ok("asr8 SD enc copy", o, sd, TID, ["report.txt", BASE + ".dec.sav"], True, bs, f"{sd}/dumps")
+check("asr8 SD enc copy: one-read preflight, report notes the rerun", "file copy: one read" in r and "select it in GodMode9 to rerun" in r and "Raw read check: " in o, r[-1200:])
+rd = RUN(sd); rel = "0:/" + os.path.relpath(rd, sd) + "/" + BASE + ".dec.sav"
+check("asr8 SD enc copy: the .dec.sav in the run folder is a menu candidate", cand(rel), rel)
+shutil.rmtree(f"{sd}/{CK}")
+o = run_path(c, sd, rel)
+check("asr8 rerun from the run folder's .dec.sav", "used as-is: " + rel in REP(sd) and "KEYSETUP" not in o and os.path.isdir(glob.glob(f"{sd}/{CK}/0x0FFE0 *")[0] + "/advanced save recovery"), o[-600:])
+shutil.rmtree(t)
+
+# SD encrypted copy, files missing (no .3ds): preflight only, raw/ copied
+t = tempfile.mkdtemp(); c = t + "/nocart"; sd = t + "/sd"; os.makedirs(sd)
+dump_set(f"{sd}/dumps", BASE, raw=og9_raw(rng), priv=PRIV2, rom=False); bs = tree_files(f"{sd}/dumps")
+o = run_path(c, sd, f"0:/dumps/{BASE}.sav")
+r = case_ok("asr8 SD enc copy, files missing", o, sd, TID, ["report.txt", "raw/" + BASE + ".sav", "raw/" + BASE + "-priv.bin", "raw/" + BASE + ".txt"], False, bs, f"{sd}/dumps")
+check("asr8 SD enc copy, files missing: why in the report", "NOT DECRYPTED: encrypted cart save copy" in r and "SAME game version" in r)
+shutil.rmtree(t)
+
+# Pokemon salvage: NER/main in the run folder
+mm = SL.make_main(rng); dec = bytearray(rng.randbytes(size)); dec[0x1000:0x1000+SL.E] = mm; dec[0x80000:0x80000+SL.E] = mm
+badp = set(range(0x20000 // 0x800, 0x60000 // 0x800)) | {0, 1}
+raw = SL.survey_raw(badp, size // 0x800, rng)
+for p_ in badp: dec[p_*0x800:(p_+1)*0x800] = rng.randbytes(0x800)
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
+cart(c, bytes(dec), raw=raw, tid=PTID); open(c + "/TESTCART.txt", "w").write(CARD2_TXT % PTID); bc = tree_files(c)
+o = run(c, sd)
+r = case_ok("asr8 Pokemon salvage", o, sd, PTID, ["report.txt", "NER/main"], False, bc, c)
+check("asr8 Pokemon salvage: preflight verdict on a decryptable cart", "--- raw read check (preflight) ---" in r and "chip damage" in r and "NER: written" in r, r[:3000])
+shutil.rmtree(t)
+
+# generic failure with partial files: the data blocks of every file broken in both copies (the blocks shared with the
+# file system metadata stay intact, so the file list can still be read) -> files_UNVERIFIED/, not Checkpoint
+TG = {"a": {"big1.bin": rnd(0x9000, 61)}, "b": {"c": {"big2.bin": rnd(0xB000, 62)}}}
+wantg = flat(TG)
+l4g, _, metag = build_save_fs(TG, total=0x7E000)
+imgg, infog = build_image([Part(l4g, None)]); bg = bytearray(imgg)
+keep = set(l4_dpfs_blocks(infog, 0, 0, metag["data_off"]))
+for key in ("dirtab", "filetab"):
+    for b_ in metag["alloc"][key]: keep.update(l4_dpfs_blocks(infog, 0, metag["data_off"] + b_ * metag["data_bs"], metag["data_bs"]))
+blk = set()
+for pth, fi in metag["fidx"].items():
+    for b_ in metag["alloc"].get(("f", fi), []):
+        blk.update(l4_dpfs_blocks(infog, 0, metag["data_off"] + b_ * metag["data_bs"], metag["data_bs"]))
+for j in sorted(blk - keep):
+    for cpy in (0, 1):
+        o_ = l3_phys(infog, 0, j, cpy)
+        for k in range(0, 0x1000, 5): bg[o_ + k] ^= 0x6B
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
+cart(c, bytes(bg)); bc = tree_files(c)
+o = run(c, sd)
+lay = layout(sd)
+r = REP(sd)
+check("asr8 generic failure: files_UNVERIFIED keeps the directory structure", "report.txt" in lay and "files_UNVERIFIED/b/c/big2.bin" in lay and "files_UNVERIFIED/a/big1.bin" in lay and all(x == "report.txt" or x.startswith("files_UNVERIFIED") for x in lay), str(lay))
+check("asr8 generic failure: same file set as the save", sorted(x[len("files_UNVERIFIED/"):] for x in lay if x.startswith("files_UNVERIFIED/")) == sorted(wantg), str(lay))
+case_ok("asr8 generic failure", o, sd, TID, lay, False, bc, c)
+check("asr8 generic failure: report marks every file UNVERIFIED, result FAILED", "FAILED (not a single file hash-verified)" in r and r.count("  UNVERIFIED") >= 2 and "  VERIFIED   " not in r and "files_UNVERIFIED/: " in r, r[-2500:])
+check("asr8 generic failure: result screen", "Result: FAILED" in o and "files_UNVERIFIED/" in o and "Nothing was written to Checkpoint" in o, o[-800:])
+shutil.rmtree(t)
+# generic failure, nothing extractable
+t = tempfile.mkdtemp(); c = t + "/cart"; sd = t + "/sd"; os.makedirs(sd)
+cart(c, rnd(0x20000, 5), raw=rnd(0x22000, 6)); o = run(c, sd)
+r = case_ok("asr8 generic nothing extractable", o, sd, TID, ["report.txt"], False)
+check("asr8 generic nothing extractable: said", "files_UNVERIFIED/: nothing extractable" in r and "Nothing could be extracted" in o)
 shutil.rmtree(t)
 
 # menu entries for SD copies

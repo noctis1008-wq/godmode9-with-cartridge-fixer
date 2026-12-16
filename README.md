@@ -35,8 +35,9 @@ Everything from the original Cartridge Fixer 2.00 is unchanged and still availab
 | **ASR for digital (eShop) titles**: the save on the SD card (`[A/B]:/title/00040000/<id>/data/00000001.sav`) is handled like a cartridge save (Pokémon dedicated path or generic mode); CARD2 wording | `asrecovery.c`, `asrcore.c` (default-layout size guard) |
 | **ASR raw survey + partial main for NER Pokémon Recovery (asr6)**: when a Pokémon save cannot be recovered, the raw cart read is checked page by page (is it really encrypted save data?) and a partial, UNVERIFIED `main` is rebuilt from the readable copies for NER Pokémon Recovery / PKHeX ([details](#when-recovery-fails-raw-check-and-partial-data-asr6)) | `asrcore.c` (`asr_raw_survey`, `asr_salvage`), `asrecovery.c` |
 | **ASR without `.dec.sav` and from SD copies (asr7)**: when GodMode9 cannot set up a cart's save crypto (no `.dec.sav`), the raw `.sav` is diagnosed instead (page classes, 128 KiB regions, two reads compared, report, optional bundle for a rescuer); copies of cart dumps on the SD card can be recovered: `<titleid>_v<NN>.dec.sav`, or the encrypted `<titleid>_v<NN>.sav` + `.3ds`/`.trim.3ds` + `-priv.bin` (decrypted on the console with the same key code as for the cart) ([details](#no-decsav-and-save-copies-on-the-sd-card-asr7)) | `asrecovery.c`, `asrcore.c` (`asr_dump_name`, `asr_raw_compare`, `asr_nodec_text`), `gamecart/save_ctr.c` (key setup from a buffer), `virtual/vcart.c` |
+| **ASR: one flow, one output folder per run (asr8)**: one confirmation and one result screen; raw read check (preflight, two reads on a cart) in every report; every by-product of a run in `0:/gm9/out/ASR_<titleid>_<time>/` (`report.txt` with 5 sections, `raw/` copied automatically when nothing can be decrypted, `NER/`, `files_UNVERIFIED/` when generic mode cannot verify a single file, the decrypted SD copy); nothing is written next to the source files ([details](#one-flow-one-output-folder-per-run-asr8)) | `asrecovery.c` |
 | Host test harness for the ASR core and glue (synthetic images only) | `tests/asr/` |
-| CI ships `GodMode9_RefFix.firm` and publishes it as a release (version string `build<N>-asr7-<commit>`) | `.github/workflows/ci.yml` |
+| CI ships `GodMode9_RefFix.firm` and publishes it as a release (version string `build<N>-asr8-<commit>`) | `.github/workflows/ci.yml` |
 
 **Notes and risks**
 
@@ -219,8 +220,8 @@ How to use:
    The game folder is the one Checkpoint uses (`0x<id> <English title>`); an existing matching folder is reused, otherwise it is created.
    If a `main` is already there you can choose a timestamped new folder, overwrite, or cancel. When salvage mode finds the previous state of the save too,
    it is stored next to it in `advanced save recovery (prev state)`.
-5. A text report is written to `0:/gm9/out/ASR_<titleid>_<time>.txt` (also when recovery fails). ASR can optionally save the decrypted
-   save image for diagnostics to `0:/gm9/out/ASR_<titleid>_<time>.dec.sav` (default: No).
+5. Every run writes one folder `0:/gm9/out/ASR_<titleid>_<time>/` with `report.txt` (also when recovery fails) and every by-product (see [asr8](#one-flow-one-output-folder-per-run-asr8)).
+   On the result screen ASR can optionally save the decrypted save image for diagnostics into that folder (default: No).
 
 Supported games: Pokémon **X, Y, Omega Ruby, Alpha Sapphire** (Gen 6) and **Sun, Moon, Ultra Sun, Ultra Moon** (Gen 7; SPI cartridges with wear leveling).
 
@@ -252,7 +253,7 @@ If the cartridge is **not** one of the Pokémon titles above, ASR switches to *g
    - **UNVERIFIED**: some bytes match neither copy (or the hash tree / file system metadata themselves could not be trusted). The exact byte ranges are listed in the report; the file is still written (current copy), so you can inspect it, but do not trust those bytes.
      Verification works in 4 KiB hash blocks, so a bad block can also mark neighbouring small files that share the block.
 4. **Salvage is automatic.** If the normal check fails, ASR picks, block by block, between the current and the other DPFS copy using the hashes, and recovers from damaged DIFI/DPFS headers using the second header copy or (only for 1 MiB saves) the default ORAS/XY layout. It never claims verification it does not have.
-5. The report `0:/gm9/out/ASR_<titleid>_<time>.txt` contains the flash facts, the save state used, the log and a per-file table (verdict, size, unverified ranges). The optional diagnostic `.dec.sav` prompt (default: No) is the same as in the Pokémon path.
+5. The report `0:/gm9/out/ASR_<titleid>_<time>/report.txt` contains the flash facts, the save state used, the log and a per-file table (verdict, size, unverified ranges). The optional diagnostic `.dec.sav` prompt (default: No) is the same as in the Pokémon path.
 
 6. **Newest state + previous state (asr4).** When salvage mode finds two save states (the container keeps the newest and the previous one), ASR now saves **both** if they differ:
    - `advanced save recovery/` = the **newest** save state. Parts that could not be verified are marked UNVERIFIED in the report/screen (they are still written so you can inspect them).
@@ -271,7 +272,7 @@ The Pokémon path and its output are unchanged by generic mode.
 If no `main` can be recovered from a Pokémon cartridge save, ASR now does two more things before it gives up (read-only as always):
 
 1. **Raw check.** It looks at the save exactly as it came from the cart (`C:/<name>.sav`, still encrypted) in 2 KiB pages. On a CARD2 cart every page of a written save is ciphertext and looks random. Pages that do not (the same fixed pattern on many pages, all `0xFF`/`0x00`, other plain data) **did not come back from the cart as save data**: no key or parser can recover them. The prompt says how much of the save area is affected ("Not a software error"), and the report lists the page ranges.
-2. **Partial data for NER Pokémon Recovery.** It looks for copies of the game's `main` in the readable parts by their block table (the container keeps two copies), rebuilds one `main` block by block (a block whose CRC16 matches in some copy is taken whole from that copy; otherwise page by page from readable pages; unreadable bytes become `0x00`) and counts the Pokémon whose own checksum is valid. The file goes to `0:/gm9/out/ASR_<titleid>_<time> for NER/main` (or `salvage_image.bin` when no copy of the `main` was found but Pokémon were). Open it in **NER Pokémon Recovery** (or PKHeX) to take out what survived. It is **UNVERIFIED** and is never written to the Checkpoint folder: do not restore it to the game as is.
+2. **Partial data for NER Pokémon Recovery.** It looks for copies of the game's `main` in the readable parts by their block table (the container keeps two copies), rebuilds one `main` block by block (a block whose CRC16 matches in some copy is taken whole from that copy; otherwise page by page from readable pages; unreadable bytes become `0x00`) and counts the Pokémon whose own checksum is valid. The file goes to `0:/gm9/out/ASR_<titleid>_<time>/NER/main` (or `NER/salvage_image.bin` when no copy of the `main` was found but Pokémon were). Open it in **NER Pokémon Recovery** (or PKHeX) to take out what survived. It is **UNVERIFIED** and is never written to the Checkpoint folder: do not restore it to the game as is.
 
 Checked on a PC with synthetic data (`tests/asr/test_salvage.py`) and with a public test `main` damaged like a real cart (62% of the save area unreadable): NER Pokémon Recovery read the rebuilt `main` normally, with box positions, bag and trainer data.
 
@@ -285,15 +286,21 @@ Checked on a PC with synthetic data (`tests/asr/test_salvage.py`) and with a pub
 
 - the raw save is read **twice** and compared page by page. Reads that differ point to a **contact / communication problem** (clean the contacts, re-insert, dump again); identical reads with non-save pages point to **chip damage**; identical reads where everything looks like ciphertext point to a **header-only failure** (the save itself looks intact);
 - the 2 KiB pages are classified (ciphertext / fixed pattern such as `00 11 00 11` / all 0x00 / all 0xFF) and the 128 KiB regions that hold data are listed;
-- the cart info (`.txt`), the NCSD save-crypto flags from the `.3ds` header and the SHA-256 of both reads go into the report `0:/gm9/out/ASR_<titleid>_<time>_noDec.txt`;
-- optionally (default **No**) `.sav`, `-priv.bin` and `.txt` (and the second read if it differed) are copied to `0:/gm9/out/ASR_<titleid>_<time> raw bundle/` so the folder can be sent to a rescuer.
+- the cart info (`.txt`), the NCSD save-crypto flags from the `.3ds` header and the SHA-256 of both reads go into the report `0:/gm9/out/ASR_<titleid>_<time>/report.txt`;
+- since asr8 `.sav`, `-priv.bin` and `.txt` (and the second read if it differed) are copied automatically to `0:/gm9/out/ASR_<titleid>_<time>/raw/` so the folder can be sent to a rescuer.
 
 **Copies on the SD card.** Copy the cart files from `C:` to the SD card (keep GodMode9's names, e.g. `000400000011C500_v02.dec.sav`). Selecting one of them now shows **Advanced save recovery** too (only files named `<16-digit title ID>_v<number>.dec.sav` / `.sav`; other files are not affected):
 
 - `<titleid>_v<NN>.dec.sav` (decrypted): recovered like the cart (Pokémon path / generic mode / salvage), output to the same places. The title ID comes from the file name; a `.3ds`/`.trim.3ds` with the same name is used for the title name.
-- `<titleid>_v<NN>.sav` (encrypted, CARD2 carts such as Pokémon X/Y/OR/AS): needs, next to it with the same name, the **`-priv.bin` of the same cart** (its unique ID is part of the key) and a **`.3ds` or `.trim.3ds` of the same game version** (it may come from another good cart of the same version). ASR builds the save key with the same code GodMode9 uses for an inserted cart, decrypts the copy on the console, checks that the result is a save container (DISA) and writes `<titleid>_v<NN>.dec.sav` next to it, then runs the normal recovery. The report says that the key came from the file header. If the decryption does not give a save (other game version, another cart's `-priv.bin`, damaged data), or a file is missing, the raw diagnosis above is run on the copy instead. SD copies of SPI-flash saves (encrypted) are not supported.
+- `<titleid>_v<NN>.sav` (encrypted, CARD2 carts such as Pokémon X/Y/OR/AS): needs, next to it with the same name, the **`-priv.bin` of the same cart** (its unique ID is part of the key) and a **`.3ds` or `.trim.3ds` of the same game version** (it may come from another good cart of the same version). ASR builds the save key with the same code GodMode9 uses for an inserted cart, decrypts the copy on the console, checks that the result is a save container (DISA) and writes `<titleid>_v<NN>.dec.sav` into the run folder (since asr8; not next to the source), then runs the normal recovery. The report says that the key came from the file header. If the decryption does not give a save (other game version, another cart's `-priv.bin`, damaged data), or a file is missing, the raw diagnosis above is run on the copy instead. SD copies of SPI-flash saves (encrypted) are not supported.
 
 > **Status (asr7):** checked on a PC only: the real key code (`gamecart/save_ctr.c`) runs in a host test with synthetic keys and gives the same key and the same plaintext for the cart path and the SD path. **On real hardware it still has to be confirmed that the SD `.sav` + `.3ds` + `-priv.bin` decryption gives exactly the same file as `C:/<name>.dec.sav` of a working cart.**
+
+### One flow, one output folder per run (asr8)
+
+Every run, whatever was selected, now goes: **one confirmation** (what is read, output folder; **B** = nothing is written) → **preflight**: raw read check of the encrypted save when there is one (cart `C:/<name>.sav` always read twice; SD `.sav` copies once; SD title saves and `.dec.sav` copies without a raw `.sav`: "not applicable (already decrypted)"; SPI flash: page classes for information only) → **decrypt** (cart path unchanged) → **recovery** → **one result screen**, which also offers **A = save the decrypted image for diagnostics** (default **B = no**). When nothing can be decrypted, the run ends after the preflight.
+
+Each run writes `0:/gm9/out/ASR_<titleid>_<time>/`: `report.txt` (CRLF; sections 1. input, 2. preflight, 3. decrypt / key source, 4. recovery result, 5. outputs written), `raw/` (`.sav`, `-priv.bin`, `.txt`, `read2_…` if the reads differed; copied automatically when decryption was not possible), `<titleid>_v<NN>.dec.sav` (decrypted SD copy: no longer written next to the source; select it to rerun), `NER/main` or `NER/salvage_image.bin` (Pokémon, no verified `main`), `files_UNVERIFIED/` (generic mode when not a single file passes the hash tree; never Checkpoint; "nothing extractable" is reported), and the optional decrypted image. Verified results go to Checkpoint as before. Nothing is written to the cart or next to the selected files.
 
 **日本語.** 「Advanced save recovery」は、ポケモンのカートリッジからセーブデータ本体（`main`）を直接取り出し、Checkpoint の保存フォルダに書き出す機能です。
 カートリッジのセーブが壊れている場合は自動で修復（サルベージ）モードに切り替え、前の世代のデータやブロックごとのCRCを使って復元し、どこまで確実かを表示します。
@@ -305,7 +312,7 @@ Checked on a PC with synthetic data (`tests/asr/test_salvage.py`) and with a pub
 2. カートリッジの `.sav`（または `-priv.bin`）を選んで **A** を押し、**Advanced save recovery** を選びます（「Open containing folder」の次に表示されます）。
 3. 確認して実行します。カートリッジは読み取りのみで、書き込みません。
 4. 結果は `0:/3ds/Checkpoint/saves/<ゲームのフォルダ>/advanced save recovery/main` に保存されます。すでに `main` がある場合は、新しいフォルダに保存するか、上書きするか、中止するかを選べます。
-5. レポートは `0:/gm9/out/ASR_<タイトルID>_<時刻>.txt` に保存されます（失敗した場合も出力されます）。診断用に復号済みセーブ画像を保存するか尋ねられます（既定は「いいえ」）。
+5. 実行ごとに `0:/gm9/out/ASR_<タイトルID>_<時刻>/` というフォルダを1つ作り、レポート `report.txt`（失敗した場合も出力されます）と、ほかの出力をすべてそこに入れます（asr8 の節を参照）。結果画面で、診断用に復号済みセーブ画像も保存するかを選べます（既定は「いいえ」）。
 
 対応ソフト: ポケモン **X・Y・オメガルビー・アルファサファイア**、**サン・ムーン・ウルトラサン・ウルトラムーン**。
 
@@ -320,7 +327,7 @@ Checked on a PC with synthetic data (`tests/asr/test_salvage.py`) and with a pub
    - **RECOVERED FROM PREVIOUS COPY (verified)**: 最新のブロックは不一致だが、もう一方（古い世代）のDPFSコピーがハッシュと一致。検証済みですが**古いデータ**です。
    - **UNVERIFIED**: どちらのコピーにも一致しないバイトがある（またはハッシュツリー／ファイルシステム情報自体が信頼できない）。該当するバイト範囲をレポートに記載します。ファイルは（現在のコピーで）書き出されますが、その範囲は信用しないでください。検証は4KiBのハッシュブロック単位なので、同じブロックを共有する小さなファイルも巻き込まれることがあります。
 4. **サルベージは自動。** 通常の検査に失敗した場合、ハッシュを使ってブロックごとに現在／もう一方のDPFSコピーを自動選択し、DIFI/DPFSヘッダが壊れていても、もう一方のヘッダ控えや既定レイアウトで復旧を試みます。検証できていないものを「検証済み」とは決して表示しません。
-5. レポート `0:/gm9/out/ASR_<タイトルID>_<時刻>.txt` には、フラッシュの情報、使用したセーブ世代、ログ、ファイルごとの表（判定・サイズ・未検証範囲）が入ります。診断用の `.dec.sav` の保存確認（既定は「いいえ」）はポケモンの場合と同じです。
+5. レポート `0:/gm9/out/ASR_<タイトルID>_<時刻>/report.txt` には、フラッシュの情報、使用したセーブ世代、ログ、ファイルごとの表（判定・サイズ・未検証範囲）が入ります。診断用の `.dec.sav` の保存確認（既定は「いいえ」）はポケモンの場合と同じです。
 
 6. **最新の状態＋1つ前の状態（asr4）。** サルベージ時にセーブコンテナ内の2世代（最新と1つ前）が見つかり、内容が異なる場合は**両方**を保存します。
    - `advanced save recovery/` = **最新**のセーブ状態。検証できなかった部分はレポートと画面で UNVERIFIED と表示されます（確認用に書き出しもされます）。
@@ -348,7 +355,7 @@ GodMode9の`.txt`が **CARD2** と表示するカートリッジ（第6世代の
 ポケモンのセーブから `main` を復元できなかった場合、ASRはあきらめる前に次の2つを行います（読み取りのみ）。
 
 1. **生データの確認。** カートリッジから読んだままの（暗号化されたままの）`C:/<名前>.sav` を2KiBごとに調べます。CARD2のカートリッジでは、書き込まれたセーブはすべて暗号文なのでランダムに見えます。そう見えない部分（同じ固定パターンが何ページも続く、全部 `0xFF`/`0x00` など）は、**カートリッジがセーブデータとして返さなかった部分**で、鍵や解析では取り戻せません。画面にはその割合（「Not a software error」）、レポートには範囲を表示します。
-2. **NER Pokémon Recovery 用の不完全なデータ。** 読める部分から、ブロック表を手がかりに `main` のコピー（コンテナに2つあります）を探し、ブロックごとに1つの `main` に組み立てます（CRC16が合うブロックはそのコピーから丸ごと、合わなければ読めるページから。どのコピーでも読めないバイトは `0x00`）。自分のチェックサムが合うポケモンの数も数えます。ファイルは `0:/gm9/out/ASR_<タイトルID>_<時刻> for NER/main` に保存されます（`main` のコピーが見つからずポケモンだけ見つかった場合は `salvage_image.bin`）。**NER Pokémon Recovery**（またはPKHeX）で開いて、残っているものを取り出してください。**未検証**のデータなので、Checkpointのフォルダには書きません。そのままゲームに戻さないでください。
+2. **NER Pokémon Recovery 用の不完全なデータ。** 読める部分から、ブロック表を手がかりに `main` のコピー（コンテナに2つあります）を探し、ブロックごとに1つの `main` に組み立てます（CRC16が合うブロックはそのコピーから丸ごと、合わなければ読めるページから。どのコピーでも読めないバイトは `0x00`）。自分のチェックサムが合うポケモンの数も数えます。ファイルは `0:/gm9/out/ASR_<タイトルID>_<時刻>/NER/main` に保存されます（`main` のコピーが見つからずポケモンだけ見つかった場合は `salvage_image.bin`）。**NER Pokémon Recovery**（またはPKHeX）で開いて、残っているものを取り出してください。**未検証**のデータなので、Checkpointのフォルダには書きません。そのままゲームに戻さないでください。
 
 #### .dec.sav が出ないとき・SDカード上のコピーから復元（asr7）
 
@@ -356,8 +363,8 @@ GodMode9の`.txt`が **CARD2** と表示するカートリッジ（第6世代の
 
 - 生データを**2回**読んで比べます。毎回違えば**接触不良・通信の問題**（端子を掃除して挿し直し、もう一度吸い出す）、毎回同じでセーブでないページがあれば**チップの故障**、毎回同じで全部が暗号文に見えれば**ヘッダーだけの問題**（セーブ本体は無事に見える）と考えられます。
 - 2KiBごとに、暗号文・固定パターン（`00 11 00 11` など）・全部0x00・全部0xFFに分け、データのある128KB領域を表示します。
-- カートリッジ情報（`.txt`）、`.3ds` のヘッダーにあるセーブ暗号の設定値、2回の読み取りのSHA-256を、レポート `0:/gm9/out/ASR_<タイトルID>_<時刻>_noDec.txt` に書きます。
-- 希望すれば（既定は「いいえ」）、`.sav`・`-priv.bin`・`.txt`（2回の読み取りが違えば2回目も）を `0:/gm9/out/ASR_<タイトルID>_<時刻> raw bundle/` にまとめます。このフォルダを修復する人に送れば済みます。
+- カートリッジ情報（`.txt`）、`.3ds` のヘッダーにあるセーブ暗号の設定値、2回の読み取りのSHA-256を、レポート `0:/gm9/out/ASR_<タイトルID>_<時刻>/report.txt` に書きます。
+- asr8 からは、`.sav`・`-priv.bin`・`.txt`（2回の読み取りが違えば2回目も）を自動で `0:/gm9/out/ASR_<タイトルID>_<時刻>/raw/` にまとめます。このフォルダを修復する人に送れば済みます。
 
 **SDカード上のコピーから。** `C:` のファイルをSDカードにコピーします（`000400000011C500_v02.dec.sav` のようなGodMode9の名前のまま）。そのファイルを選ぶと、**Advanced save recovery** が表示されます（`<16桁のタイトルID>_v<番号>.dec.sav` / `.sav` という名前のファイルだけ。ほかのファイルには影響しません）。
 
@@ -365,6 +372,12 @@ GodMode9の`.txt`が **CARD2** と表示するカートリッジ（第6世代の
 - `<タイトルID>_v<NN>.sav`（暗号化されたまま。ポケモンX・Y・OR・ASなどCARD2のカートリッジ）: 同じフォルダに同じ名前で、**同じカートリッジの `-priv.bin`**（カートリッジ固有のIDが鍵の材料です）と、**同じ版のソフトの `.3ds` か `.trim.3ds`**（同じ版なら別の正常なカートリッジから取ったものでも可）が必要です。カートリッジを挿したときと同じコードで鍵を作り、本体の中で復号し、セーブの入れ物（DISA）になっているかを確かめてから、隣に `<タイトルID>_v<NN>.dec.sav` を書き出し、通常の復元を行います。レポートには「鍵はファイルのヘッダーから作った」と書きます。復号してもセーブにならない場合（版が違う、別のカートリッジの `-priv.bin`、データの破損）や、ファイルが足りない場合は、代わりに上の生データの診断をします。SPIフラッシュのカートリッジの暗号化された `.sav` には対応していません。
 
 **注意（asr7）:** 確認はPC上だけです。実際の鍵のコード（`gamecart/save_ctr.c`）を、テスト用の鍵でPC上で動かし、カートリッジの経路とSDの経路で同じ鍵・同じ復号結果になることを確かめました。**実機で、正常なカートリッジの `C:/<名前>.dec.sav` と、SD上の `.sav` + `.3ds` + `-priv.bin` から作ったものが1バイトも違わないかの確認がまだです。**
+
+#### 1つの流れ・実行ごとに1つの出力フォルダ（asr8）
+
+何を選んでも、**最初に1回確認**（読むもの・出力先。**B** なら何も書かない）→ **事前チェック**（暗号化された生データがあれば確認。カートの `C:/<名前>.sav` は必ず2回読んで比較、SDの `.sav` は1回。ダウンロード版と `.sav` の無い `.dec.sav` は「not applicable (already decrypted)」。SPIフラッシュは参考表示のみ）→ **復号**（カートの経路は従来どおり）→ **復元** → **最後に結果画面1回**（**A** = 診断用に復号済み画像も保存、既定は **B** = 保存しない）の順です。復号できなければ事前チェックのあと終わります。
+
+出力はすべて `0:/gm9/out/ASR_<タイトルID>_<時刻>/` に入ります: `report.txt`（CRLF。1. 入力 2. 事前チェック 3. 復号・鍵 4. 復元結果 5. 書き出したもの）、`raw/`（復号できなかったとき自動でコピー。`.sav`・`-priv.bin`・`.txt`、読み取りが違えば `read2_…`）、`<タイトルID>_v<NN>.dec.sav`（SDの暗号化コピーの復号結果。元の隣には書かない。選び直せば再実行できる）、`NER/main` か `NER/salvage_image.bin`（ポケモンで検証済み `main` が無いとき）、`files_UNVERIFIED/`（汎用モードでハッシュ検査に通るファイルが1つも無いとき。Checkpoint には書かない）、選んだときの復号済み画像。検証できた結果は従来どおり Checkpoint へ。カートと選んだファイルの隣には書きません。
 
 **注意:** 実機での動作確認はまだです（汎用モードも未確認）。特に第7世代（サン・ムーン・USUM）はPC上での検証のみです。うまくいかない場合はレポートファイルを共有してください。セーブデータ、`-priv.bin`、ROM、`main` は公開しないでください。
 
