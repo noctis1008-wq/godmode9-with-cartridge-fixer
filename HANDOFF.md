@@ -37,6 +37,11 @@
 
 ## 作業ログ(新しいものが上)
 
+### 2026-12-19 — Claude(事前チェック: 未書き込みの 0xFF を損傷と判定しない)
+- やったこと: 運営者の実機テスト(build 36、正常なアルファサファイアのカート、FULLY VERIFIED)で、事前チェックが「chip damage」と出た。生データの 4% が all 0xFF(0x800-0xFFF、0x1800-0x1FFF、0x7C000-0x80FFF、0xFB000-末尾)と「other」1 ページ(0x1000-0x17FF)で、どれもゲームがまだ書いていない場所(IVFC L4 の unhashed 5 ブロック = 0x5000 とも一致)。CARD2 では書いていない場所は 0xFF で返るのが普通。`asr_raw_survey` に `ASR_PG_PART`(暗号文のあとページ末まで 0xFF)を足し、0xFF と PART は「未書き込み(正常)」として、損傷の判定(`ASR_PG_SUSPECT` = 固定パターン + 0x00 + other)から外した。サルベージでは PART ページを読めるページとして扱う。復元の処理は変えていない。
+- 確かめたこと: `make check` 全部通過(グルー 252: 実機と同じ配置の合成データで「raw read looks intact」「Raw read check: OK」になる確認を追加)。固定パターン(00 11)の損傷判定のテストは従来どおり通る。firm は CI で作る。実機では未確認。
+- 次の人へ: ブランチ `fix-preflight-unwritten` に push(リリースは出ない)。運営者の了承が出たら `reference-fix` に入れる。
+
 ### 2026-12-19 — Claude(asr8: 結果画面の A で復号済み画像が保存されない不具合を修正)
 - やったこと: 運営者の実機テスト(build 35、カートで成功 → 結果画面で A)で、実行フォルダに `report.txt` しかできなかった。原因は `asrecovery.c` の診断用画像の保存で、GodMode9 の `PathCopy`(第 1 引数は保存先の**フォルダ**。`<フォルダ>/<元の名前>` に書く)に保存先の**ファイル名**を渡していたこと(`<run>/<名前>.dec.sav/<名前>.dec.sav` に書こうとして失敗し、レポートには WRITE FAILED)。完全なパスを受け取る `PathMoveCopy(dp, R->dec, &fl, false)` に変更。版(asr8)と画面・出力は変えていない。
 - テストの穴: `tests/asr/glue_host.c` の `PathCopy` のスタブが第 1 引数をファイル名として扱っていたため、テストが通っていた。スタブを GodMode9 と同じ意味(`PathCopy` = フォルダ、`PathMoveCopy` = 完全なパス)に直した。直したスタブで元のコードを動かすと 4 件失敗し(「asr8 cart success + diag: run folder layout ['report.txt']」は実機と同じ症状)、修正後は `make check` 全部通過(汎用 788・グルー 249・サルベージ 43・asr7 39・save_ctr 40)。

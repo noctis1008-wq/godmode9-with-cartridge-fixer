@@ -2164,7 +2164,17 @@ int asr_raw_survey(const uint8_t* raw, uint32_t size, AsrRawSurvey* s) {
         if (ff) s->cls[i] = ASR_PG_FF;
         else if (zz) s->cls[i] = ASR_PG_ZERO;
         else if (distinct >= 200) s->cls[i] = ASR_PG_CIPHER;
-        else { s->cls[i] = ASR_PG_LOW; hs[i] = page_hash(p, ASR_RAW_PAGE) | 1; }
+        else {
+            // ciphertext, then unwritten 0xFF up to the end of the page: the last page of a written area
+            U32 t = 0, hd = 0, hseen[8] = { 0 };
+            while (t < ASR_RAW_PAGE && p[ASR_RAW_PAGE - 1 - t] == 0xFF) t++;
+            U32 L = ASR_RAW_PAGE - t;
+            for (U32 k = 0; k < L; k++) { U8 b = p[k]; if (!(hseen[b >> 5] & (1u << (b & 31)))) { hseen[b >> 5] |= 1u << (b & 31); hd++; } }
+            // random bytes: L=32 -> ~30 distinct, L=256 -> ~162, L>=1024 -> ~251; require ~70% of that
+            U32 need = (L >= 1024) ? 176 : (L >= 256) ? 113 + (L - 256) * 63 / 768 : L * 113 / 256;
+            if (t >= 16 && L >= 32 && hd >= need) s->cls[i] = ASR_PG_PART;
+            else { s->cls[i] = ASR_PG_LOW; hs[i] = page_hash(p, ASR_RAW_PAGE) | 1; }
+        }
     }
     // the most frequent low-entropy page (a fixed response of the cart for whole NAND pages)
     U32 best = 0, best_n = 0;
@@ -2185,12 +2195,13 @@ int asr_raw_survey(const uint8_t* raw, uint32_t size, AsrRawSurvey* s) {
     free(hs);
     for (U32 i = 0; i < np; i++) s->n[s->cls[i]]++;
 
-    static const char* nm[5] = { "ciphertext (looks like save data)", "fixed pattern", "all 0xFF", "all 0x00", "other non-ciphertext" };
+    static const char* nm[ASR_PG_N] = { "ciphertext (looks like save data)", "fixed pattern", "all 0xFF (never written: normal)", "all 0x00", "other non-ciphertext", "ciphertext, then 0xFF (end of written data: normal)" };
     char* w = s->text;
     size_t left = sizeof(s->text);
-    int l = snprintf(w, left, "raw survey (encrypted save as read from the cart, 0x%X-byte pages): %lu pages, ciphertext %lu (%lu%%), not ciphertext %lu (%lu%%)\n",
-        ASR_RAW_PAGE, (unsigned long) np, (unsigned long) s->n[0], (unsigned long) (s->n[0] * 100u / np),
-        (unsigned long) (np - s->n[0]), (unsigned long) ((np - s->n[0]) * 100u / np));
+    int l = snprintf(w, left, "raw survey (encrypted save as read from the cart, 0x%X-byte pages): %lu pages, ciphertext %lu (%lu%%), never written (0xFF) %lu (%lu%%), suspect %lu (%lu%%)\n",
+        ASR_RAW_PAGE, (unsigned long) np, (unsigned long) (s->n[0] + s->n[ASR_PG_PART]), (unsigned long) ((s->n[0] + s->n[ASR_PG_PART]) * 100u / np),
+        (unsigned long) s->n[ASR_PG_FF], (unsigned long) (s->n[ASR_PG_FF] * 100u / np),
+        (unsigned long) ASR_PG_SUSPECT(s->n), (unsigned long) (ASR_PG_SUSPECT(s->n) * 100u / np));
     if (l > 0 && (size_t) l < left) { w += l; left -= l; }
     if (s->pattern_pages) {
         l = snprintf(w, left, "  fixed pattern page x%lu, starts %02X %02X %02X %02X %02X %02X %02X %02X\n", (unsigned long) s->pattern_pages,
@@ -2417,15 +2428,16 @@ U32 asr_raw_compare(const uint8_t* a, const uint8_t* b, uint32_t size, uint32_t*
 }
 
 void asr_nodec_text(const AsrRawSurvey* sv, int reads, uint32_t ndiff, uint32_t first, char* rep, size_t rsz, char* brief, size_t bsz, int mode) {
-    U32 np = sv->pages, nc = np - sv->n[ASR_PG_CIPHER];
-    U32 pct[5];
-    for (int k = 0; k < 5; k++) pct[k] = np ? sv->n[k] * 100u / np : 0;
+    U32 np = sv->pages, nc = ASR_PG_SUSPECT(sv->n); // all-0xFF / PART pages: never written, normal on CARD2
+    U32 pct[ASR_PG_N];
+    for (int k = 0; k < ASR_PG_N; k++) pct[k] = np ? sv->n[k] * 100u / np : 0;
+    pct[0] = np ? (sv->n[ASR_PG_CIPHER] + sv->n[ASR_PG_PART]) * 100u / np : 0;
     char regs[96] = "", *w = regs;
     U32 nreg = (np + 63) / 64, ndata = 0;
     // 128 KiB regions (64 pages): which of them hold ciphertext
     for (U32 r = 0; r < nreg && w < regs + sizeof(regs) - 8; r++) {
         U32 c = 0;
-        for (U32 i = r * 64; i < np && i < r * 64 + 64; i++) c += (sv->cls[i] == ASR_PG_CIPHER);
+        for (U32 i = r * 64; i < np && i < r * 64 + 64; i++) c += (sv->cls[i] == ASR_PG_CIPHER) || (sv->cls[i] == ASR_PG_PART);
         if (c) { w += snprintf(w, regs + sizeof(regs) - w, " %lu", (unsigned long) r); ndata++; }
     }
     if (!ndata) snprintf(regs, sizeof(regs), " none");
@@ -2440,12 +2452,13 @@ void asr_nodec_text(const AsrRawSurvey* sv, int reads, uint32_t ndiff, uint32_t 
     else if (mode == 2)
         verdict = "SPI flash image: its wear-leveling map is plain text, so the page classes are for information only.\n";
     else if (reads == 2 && nc)
-        verdict = "The two reads are IDENTICAL, but part of the save area is not ciphertext: the cart returns\n"
+        verdict = "The two reads are IDENTICAL, but part of the save area is neither ciphertext nor unwritten (0xFF):\nthe cart returns "
                   "the same wrong data every time. This points to damage of the cart's memory or controller\n"
                   "(chip damage), or the save area really holds this data. Cleaning is unlikely to help,\n"
                   "but compare with a dump after cleaning anyway.\n";
     else if (reads == 2 && mode == 1)
-        verdict = "The two reads are IDENTICAL and the whole save area looks like ciphertext: the raw read looks intact.\n";
+        verdict = "The two reads are IDENTICAL and every written page looks like ciphertext: the raw read looks intact.\n"
+                  "(all-0xFF pages are areas the game never wrote: normal on a CARD2 cart)\n";
     else if (reads == 2)
         verdict = "The two reads are IDENTICAL and the whole save area looks like ciphertext: the save data\n"
                   "itself looks intact. The missing .dec.sav then points to a HEADER-ONLY failure: GodMode9 could\n"

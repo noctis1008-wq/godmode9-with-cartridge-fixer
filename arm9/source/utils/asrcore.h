@@ -139,9 +139,13 @@ int asr_spi_version(const uint8_t* raw, uint32_t raw_size);
 // like ciphertext (a fixed pattern repeated over many pages, all 0xFF/0x00, other low-entropy data) did not come back
 // from the cart as save data: decryption and parsing cannot succeed for them, whatever the keys.
 #define ASR_RAW_PAGE 0x800
-enum { ASR_PG_CIPHER = 0, ASR_PG_PATTERN = 1, ASR_PG_FF = 2, ASR_PG_ZERO = 3, ASR_PG_LOW = 4 };
+// ASR_PG_PART: ciphertext followed by unwritten 0xFF bytes (the end of a written area). All-0xFF and PART pages are
+// normal on a CARD2 cart (areas the game never wrote); only PATTERN / ZERO / LOW pages point to damage.
+enum { ASR_PG_CIPHER = 0, ASR_PG_PATTERN = 1, ASR_PG_FF = 2, ASR_PG_ZERO = 3, ASR_PG_LOW = 4, ASR_PG_PART = 5 };
+#define ASR_PG_N 6
+#define ASR_PG_SUSPECT(n) ((n)[ASR_PG_PATTERN] + (n)[ASR_PG_ZERO] + (n)[ASR_PG_LOW])
 typedef struct {
-    uint32_t pages, n[5];      // page count, pages per class (ASR_PG_*)
+    uint32_t pages, n[ASR_PG_N];      // page count, pages per class (ASR_PG_*)
     uint32_t pattern_pages;    // pages equal to the most frequent non-ciphertext page
     uint8_t pattern_head[8];   // first bytes of that page (for the report)
     uint8_t* cls;              // malloc'd, one ASR_PG_* per page (caller frees with asr_raw_free)
