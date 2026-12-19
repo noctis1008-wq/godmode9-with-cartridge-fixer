@@ -490,6 +490,17 @@ check("asr8 cart success: preflight with two reads, raw read OK", "cartridge: al
 check("asr8 cart success: key source is GodMode9's cart crypto", "key source: GodMode9's own cart save crypto" in r and "KEYSETUP" not in o and "REFRESH" not in o)
 check("asr8 cart success: confirmation names folder + Checkpoint", "Output folder:" in o and "Verified result: Checkpoint folder." in o)
 check("asr8 cart success: outputs section lists Checkpoint and default-No image", "Checkpoint output folder" in r and "decrypted image (diagnostics): not saved (default)" in r)
+# real CARD2 cart (build 36, Alpha Sapphire): never-written areas read back as all 0xFF and the end of a written area as
+# ciphertext followed by 0xFF; this is normal and must not be reported as chip damage
+t2 = tempfile.mkdtemp(); c2 = t2 + "/cart"; sd2 = t2 + "/sd"; os.makedirs(sd2)
+rw = bytearray(rnd(len(img), 72))
+for a, b in ((0x800, 0x1000), (0x1800, 0x2000), (0x7C000, 0x81000), (0xFB000, 0x100000)): rw[a:b] = b"\xff" * (b - a)
+rw[0x1000 + 0x100:0x1800] = b"\xff" * (0x700)   # partly written page: 0x100 bytes of ciphertext, then 0xFF
+cart(c2, img, raw=bytes(rw)); open(c2 + "/TESTCART.txt", "w").write(CARD2_TXT % TID)
+o2 = run(c2, sd2); r2 = REP(sd2)
+check("asr8 cart with never-written 0xFF areas: raw read OK, no chip damage", "raw read looks intact" in r2 and "(chip damage)" not in r2 and "Raw read check: OK" in o2 and "chip damage?" not in o2, r2[:2500])
+check("asr8 cart with never-written 0xFF areas: survey names them", "all 0xFF (never written: normal)" in r2 and "ciphertext, then 0xFF (end of written data: normal)" in r2 and "suspect 0 (0%)" in r2, r2[:3000])
+shutil.rmtree(t2)
 o = run(c, sd, sel=3)
 check("asr8 cancel at the Checkpoint clash: report still written, cancel noted", "Cancelled: nothing was written" in o and "Checkpoint: cancelled" in REP(sd) and NPROMPTS(o) == 3, o[-500:])
 shutil.rmtree(t)

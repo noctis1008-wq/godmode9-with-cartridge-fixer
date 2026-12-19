@@ -430,7 +430,7 @@ static void PreflightText(void) {
         (R->reads == 2) ? "cartridge: always read twice (contact problem vs chip damage)" : "file copy: one read",
         h1, (R->reads != 2) ? "- (file copy: one read only)" : R->raw2 ? h2 : h1);
     if (!R->have_sv) { Rp("raw survey: out of memory\n"); return; }
-    for (u32 i = 0; i < R->sv.pages; i++) R->nc += (R->sv.cls[i] != ASR_PG_CIPHER);
+    R->nc = ASR_PG_SUSPECT(R->sv.n); // all-0xFF / PART pages: never written (normal on CARD2)
     char* t = (char*) malloc(0x1000);
     if (t) {
         asr_nodec_text(&R->sv, R->reads, R->ndiff, R->first, t, 0x1000, R->brief, sizeof(R->brief), R->spi ? 2 : R->can_dec ? 1 : 0);
@@ -547,7 +547,7 @@ static void SalvageForNer(const u8* img, u32 size, char* summary, size_t ssz) {
     summary[0] = 0;
     // CARD2: the decrypted image has the same offsets as the raw read, so a page that is not ciphertext is unreadable
     if (R->have_sv && !R->spi && (R->raw_size == size) && (bad = (u8*) malloc(R->sv.pages))) {
-        for (u32 i = 0; i < R->sv.pages; i++) bad[i] = (R->sv.cls[i] != ASR_PG_CIPHER);
+        for (u32 i = 0; i < R->sv.pages; i++) bad[i] = (R->sv.cls[i] != ASR_PG_CIPHER) && (R->sv.cls[i] != ASR_PG_PART);
         if (R->nc) {
             Rp("raw read check: the pages that are not ciphertext did not come back from the cart as save data:\n"
                "  decryption and parsing cannot succeed there, whatever the keys (a medium problem, not a software one)\n");
