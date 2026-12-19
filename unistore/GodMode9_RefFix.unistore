@@ -6,14 +6,14 @@
     "file": "GodMode9_RefFix.unistore",
     "url": "https://raw.githubusercontent.com/noctis1008-wq/godmode9-with-cartridge-fixer/reference-fix/unistore/GodMode9_RefFix.unistore",
     "version": 3,
-    "revision": 4
+    "revision": 5
   },
   "storeContent": [
     {
       "info": {
         "title": "GodMode9 RefFix (最新版)",
         "author": "ネル (noctis1008-wq)",
-        "version": "build35",
+        "version": "build36",
         "category": [
           "utility"
         ],
@@ -23,7 +23,7 @@
         "description": "セーブデータ救出用の GodMode9 RefFix の最新版。SD:/luma/payloads/GodMode9_RefFix.firm に保存します。起動: 電源を切り、START を押しながら電源オン → 一覧から GodMode9_RefFix を選ぶ。",
         "license": "gpl-2.0",
         "icon_index": -1,
-        "last_updated": "2026-12-16 at 10:18 (UTC)"
+        "last_updated": "2026-12-19 at 14:00 (UTC)"
       },
       "GodMode9 RefFix (最新版) をダウンロード": [
         {
