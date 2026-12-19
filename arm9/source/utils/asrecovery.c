@@ -819,7 +819,7 @@ static u32 AsrRunAll(const char* path) {
             u32 fl = 0;
             if (R->base[0]) snprintf(dp, sizeof(dp), "%s/%s.dec.sav", R->run, R->base);
             else snprintf(dp, sizeof(dp), "%s/decrypted_save.bin", R->run);
-            Out("decrypted image (diagnostics): %s %s\n", PathCopy(dp, R->dec, &fl) ? "saved" : "WRITE FAILED", dp);
+            Out("decrypted image (diagnostics): %s %s\n", PathMoveCopy(dp, R->dec, &fl, false) ? "saved" : "WRITE FAILED", dp);
         } else Out("decrypted image (diagnostics): not saved (default)\n");
     } else ShowPrompt(false, "Advanced save recovery%s\n \n%s \nFolder: %s/", gm, scr, R->run);
 

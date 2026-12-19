@@ -69,7 +69,9 @@ FRESULT fvx_opendir(DIR* d, const char* p) { d->h = opendir(mp(p)); return d->h 
 FRESULT fvx_readdir(DIR* d, FILINFO* f) { struct dirent* e = d->h ? readdir((struct __dirstream*) d->h) : NULL; f->fname[0] = 0; if (!e) return FR_OK; snprintf(f->fname, sizeof(f->fname), "%s", e->d_name); f->fattrib = e->d_type == DT_DIR ? AM_DIR : 0; return FR_OK; }
 FRESULT fvx_closedir(DIR* d) { if (d->h) closedir((struct __dirstream*) d->h); return FR_OK; }
 bool CheckWritePermissions(const char* p) { (void) p; return true; }
-bool PathCopy(const char* dst, const char* src, u32* fl) { (void) fl; if (wv(dst)) return false; fvx_rmkpath(dst); char a[1024], cmd[2200]; snprintf(a, sizeof(a), "%s", mp(src)); snprintf(cmd, sizeof(cmd), "cp '%s' '%s'", a, mp(dst)); return system(cmd) == 0; }
+// GodMode9: PathMoveCopy takes the full destination path, PathCopy a destination DIRECTORY (dest = destdir/<name of orig>)
+bool PathMoveCopy(const char* dst, const char* src, u32* fl, bool move) { (void) fl; if (move || wv(dst)) return false; fvx_rmkpath(dst); char a[1024], cmd[2200]; snprintf(a, sizeof(a), "%s", mp(src)); snprintf(cmd, sizeof(cmd), "cp '%s' '%s'", a, mp(dst)); return system(cmd) == 0; }
+bool PathCopy(const char* dir, const char* src, u32* fl) { const char* n = strrchr(src, '/'); if (!n) return false; char d[1024]; snprintf(d, sizeof(d), "%s/%s", dir, n + 1); struct stat st; if (stat(mp(dir), &st) != 0 || !S_ISDIR(st.st_mode)) return false; return PathMoveCopy(d, src, fl, false); }
 static void show(const char* k, const char* fmt, va_list ap) { printf("[%s] ", k); vprintf(fmt, ap); printf("\n"); }
 bool ShowPrompt(bool ask, const char* fmt, ...) { va_list ap; va_start(ap, fmt); show(ask ? "ASK" : "MSG", fmt, ap); va_end(ap); return ask ? ((getenv("ASR_NO") && strstr(fmt, getenv("ASR_NO"))) ? 0 : strstr(fmt, "diagnostics?") ? DIAG : strstr(fmt, "rescuer?") ? (getenv("ASR_BUNDLE") != NULL) : 1) : true; }
 void ShowString(const char* fmt, ...) { (void) fmt; }
